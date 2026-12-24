@@ -59,3 +59,17 @@ def test_report_gives_the_real_reason_for_globals(tmp_path):
     assert "look(str) -> python: line 11: reads global TABLE (a dict" in got.stderr
     assert "apply_all(list[str]) -> python: line 16: shout is a function" in got.stderr
     assert "not defined" not in got.stderr
+
+
+def test_native_overflow_reruns_in_python_or_stops_clearly(tmp_path):
+    src = "import sys\nx = int(sys.stdin.read())\nprint('start')\nfor i in range(70):\n    x = x * 2\nprint(x)\n"
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    want = subprocess.run([sys.executable, str(p)], input="3\n", capture_output=True, text=True)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], input="3\n", capture_output=True, text=True)
+    assert got.returncode == 0 and got.stdout == want.stdout
+    # A standalone binary cannot rerun: it stops with an error rather than print a wrong number.
+    subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "prog")], check=True)
+    alone = subprocess.run([str(tmp_path / "prog")], input="3\n", capture_output=True, text=True)
+    assert alone.returncode == 1 and alone.stdout == "start\n"
+    assert alone.stderr.startswith("OverflowError: an int outgrew 64 bits")

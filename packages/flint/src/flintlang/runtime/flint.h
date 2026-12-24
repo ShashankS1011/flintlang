@@ -69,19 +69,25 @@ template <class T> struct Rc {
 inline std::string g_out;
 // Inside a CPython extension (FLINT_EXT), output and input go through Python's sys.stdout and sys.stdin.
 inline void (*g_out_hook)(const char*, size_t) = nullptr;
+// True once something outside the process has seen output. Until then a native run that meets
+// something only CPython can do exactly (an int past 64 bits) can start over in CPython unseen.
+inline bool g_committed = false;
+inline size_t g_flush_at = (size_t)1 << 16;  // `flint run` raises this so that a rerun stays possible
 inline void flush_out() {
   if (g_out.empty()) { if (!g_out_hook) fflush(stdout); return; }
+  g_committed = true;
   if (g_out_hook) g_out_hook(g_out.data(), g_out.size());
   else { fwrite(g_out.data(), 1, g_out.size(), stdout); fflush(stdout); }
   g_out.clear();
 }
-inline void maybe_flush() { if (g_out.size() > (1 << 16)) flush_out(); }
+inline void maybe_flush() { if (g_out.size() > g_flush_at) flush_out(); }
 
 #ifdef FLINT_EXT
 // In an extension, errors become Python exceptions instead of ending the process.
 struct FlintRaise { const char* kind; std::string msg; };
 [[noreturn]] inline void die(const char* kind, const char* msg) { throw FlintRaise{kind, msg}; }
 [[noreturn]] inline void sys_exit(i64 code = 0) { throw FlintRaise{"SystemExit", std::to_string(code)}; }
+[[noreturn]] __attribute__((cold, noinline)) inline void beyond_native(const char* why) { throw FlintRaise{"FlintFallback", why}; }
 #else
 [[noreturn]] inline void die(const char* kind, const char* msg) {
   flush_out();
@@ -89,18 +95,25 @@ struct FlintRaise { const char* kind; std::string msg; };
   exit(1);
 }
 [[noreturn]] inline void sys_exit(i64 code = 0) { flush_out(); exit((int)code); }
+void rerun_in_python(const char* why);
+// The program needs something only CPython does exactly (an int past 64 bits, ...). Under `flint run`,
+// if no output has left the process yet, it starts over in CPython; otherwise it stops with an error.
+[[noreturn]] __attribute__((cold, noinline)) inline void beyond_native(const char* why) {
+  rerun_in_python(why);
+  flush_out();
+  fprintf(stderr, "OverflowError: %s, and Flint's native build cannot continue exactly (it had already "
+                  "written output, or was not started by `flint run`; python3 runs this program correctly)\n", why);
+  exit(1);
+}
 #endif
 
-// 64-bit integer arithmetic. Inside an extension, overflow (where Python would grow the int) hands the call back to CPython.
-#ifdef FLINT_EXT
-inline i64 ck_add(i64 a, i64 b) { i64 r; if (__builtin_add_overflow(a, b, &r)) die("FlintOverflow", "int overflow"); return r; }
-inline i64 ck_sub(i64 a, i64 b) { i64 r; if (__builtin_sub_overflow(a, b, &r)) die("FlintOverflow", "int overflow"); return r; }
-inline i64 ck_mul(i64 a, i64 b) { i64 r; if (__builtin_mul_overflow(a, b, &r)) die("FlintOverflow", "int overflow"); return r; }
-#else
-inline i64 ck_add(i64 a, i64 b) { return a + b; }
-inline i64 ck_sub(i64 a, i64 b) { return a - b; }
-inline i64 ck_mul(i64 a, i64 b) { return a * b; }
-#endif
+// 64-bit integer arithmetic, checked: where Python would grow the int, the work moves to CPython.
+[[noreturn]] inline void int_overflow() { beyond_native("an int outgrew 64 bits"); }
+inline i64 ck_add(i64 a, i64 b) { i64 r; if (__builtin_add_overflow(a, b, &r)) int_overflow(); return r; }
+inline i64 ck_sub(i64 a, i64 b) { i64 r; if (__builtin_sub_overflow(a, b, &r)) int_overflow(); return r; }
+inline i64 ck_mul(i64 a, i64 b) { i64 r; if (__builtin_mul_overflow(a, b, &r)) int_overflow(); return r; }
+inline bool small40(i64 x) { return x >= -((i64)1 << 40) && x <= ((i64)1 << 40); }
+inline i64 ck_neg(i64 a) { if (a == INT64_MIN) int_overflow(); return -a; }
 
 // ---------- strings: byte strings, views into memory that is never freed
 
@@ -878,7 +891,8 @@ inline i64 isqrt(i64 n) {
 inline i64 round_(double x) {
   if (std::isnan(x)) die("ValueError", "cannot convert float NaN to integer");
   double r = std::nearbyint(x);
-  if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) die("FlintOverflow", "int overflow");
+  if (std::isinf(r)) die("OverflowError", "cannot convert float infinity to integer");
+  if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) int_overflow();
   return (i64)r;
 }
 inline double round_(double x, i64 n) {
@@ -920,7 +934,7 @@ inline i64 round_(i64 x, i64 n) {  // ints stay ints; ties go to the even multip
   if (2 * r > p || (2 * r == p && (q & 1))) q++;
   return ck_mul(q, p);
 }
-inline i64 iabs(i64 x) { return x < 0 ? -x : x; }
+inline i64 iabs(i64 x) { return x < 0 ? ck_neg(x) : x; }
 inline double iabs(double x) { return std::fabs(x); }
 
 // ---------- str(), print and repr
@@ -1011,7 +1025,7 @@ template <class... A> void pr(Str sep, Str end, bool err, const A&... a) {
   auto one = [&](const auto& x) { if (!first) put(o, sep); first = false; put(o, x); };
   (one(a), ...);
   put(o, end);
-  if (err) { flush_out(); fwrite(tmp.data(), 1, tmp.size(), stderr); }
+  if (err) { flush_out(); g_committed = true; fwrite(tmp.data(), 1, tmp.size(), stderr); }
   else maybe_flush();
 }
 inline void out_write(Str s) { put(g_out, s); maybe_flush(); }
@@ -1218,6 +1232,7 @@ inline File f_open(Str path, Str mode) {
   std::string p(path.p, (size_t)path.n), m(mode.p, (size_t)mode.n);
   File r;
   if (m.find('w') != std::string::npos || m.find('a') != std::string::npos) {
+    if (m.find('a') != std::string::npos) g_committed = true;  // appending twice would not be the same
     r.f->w = fopen(p.c_str(), m.find('a') != std::string::npos ? "ab" : "wb");
     if (!r.f->w) die("FileNotFoundError", p.c_str());
     return r;
@@ -1671,7 +1686,9 @@ template <class T, class F> T l_min(const List<T>& l, F key) {
 }
 template <class C> auto l_max(const C& c) { return l_max(to_list(c)); }
 template <class C> auto l_min(const C& c) { return l_min(to_list(c)); }
-template <class R, class T> R l_sum(const List<T>& l) { R s = 0; for (auto& x : *l.v) s += (R)x; return s; }
+inline i64 acc_add(i64 a, i64 b) { return ck_add(a, b); }
+inline double acc_add(double a, double b) { return a + b; }
+template <class R, class T> R l_sum(const List<T>& l) { R s = 0; for (auto& x : *l.v) s = acc_add(s, (R)x); return s; }
 
 template <class T> void h_push(const List<T>& h, const T& x) { h.v->push_back(x); std::push_heap(h.v->begin(), h.v->end(), std::greater<>()); }
 template <class T> T h_pop(const List<T>& h) {
@@ -1692,6 +1709,46 @@ inline Set<Str> set_from(Str s) { Set<Str> r; r.update(s); return r; }
 inline List<Str> g_argv;
 inline void set_argv(int argc, char** argv) { for (int i = 0; i < argc; i++) g_argv.append(Str(argv[i], (i64)strlen(argv[i]))); }
 
+#if !defined(FLINT_EXT) && !defined(__EMSCRIPTEN__)
+// `flint run` passes FLINT_RERUN = "<python>\n<script>\n<pythonpath>". The rerun gets the same argv and
+// the same stdin: whatever this process read is replayed from a temporary file.
+inline void rerun_in_python(const char* why) {
+  const char* spec = getenv("FLINT_RERUN");
+  if (!spec || g_committed) return;
+  std::string sp(spec);
+  size_t a = sp.find('\n'), b = a == std::string::npos ? a : sp.find('\n', a + 1);
+  if (b == std::string::npos) return;
+  std::string py = sp.substr(0, a), script = sp.substr(a + 1, b - a - 1), path = sp.substr(b + 1);
+  if (g_loaded) {
+    const char* td = getenv("TMPDIR");
+    std::string t = std::string(td && *td ? td : "/tmp") + "/flint-stdin-XXXXXX";
+    int fd = mkstemp(t.data());
+    if (fd < 0) return;
+    unlink(t.c_str());
+    for (i64 off = 0; off < g_in.n;) {
+      ssize_t w = write(fd, g_in.p + off, (size_t)(g_in.n - off));
+      if (w <= 0) { close(fd); return; }
+      off += w;
+    }
+    lseek(fd, 0, SEEK_SET);
+    dup2(fd, 0);
+    close(fd);
+  }
+  if (!path.empty()) {
+    const char* old = getenv("PYTHONPATH");
+    setenv("PYTHONPATH", (old && *old ? path + ":" + old : path).c_str(), 1);
+  }
+  setenv("FLINT_RERUN_WHY", why, 1);
+  unsetenv("FLINT_RERUN");
+  std::vector<std::string> args = {py, "-c", "import sys; from flintlang.hybrid import main; main(sys.argv[1:])", script};
+  for (i64 i = 1; i < len(g_argv); i++) args.push_back(std::string(g_argv[i].p, (size_t)g_argv[i].n));
+  std::vector<char*> av;
+  for (auto& x : args) av.push_back(x.data());
+  av.push_back(nullptr);
+  execv(py.c_str(), av.data());  // only returns on failure: then the caller reports the error
+}
+#endif
+
 // ---------- entry point: run on a 1 GB stack so deep recursion works
 
 void flint_main();
@@ -1705,6 +1762,7 @@ inline int flint_start() {
   pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setstacksize(&a, (size_t)1 << 30);
+  if (getenv("FLINT_RERUN")) g_flush_at = (size_t)64 << 20;
   pthread_t t;
   pthread_create(&t, &a, flint_thread, nullptr);
   pthread_join(t, nullptr);

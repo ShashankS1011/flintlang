@@ -392,6 +392,9 @@ def jit_report():
 
 def main(argv):
     path = argv[0]
+    if REPORT and os.environ.get("FLINT_RERUN_WHY"):
+        sys.stderr.write(f"flint: the native build stopped before any output ({os.environ['FLINT_RERUN_WHY']}); "
+                         "running it in Python instead\n")
     with open(path) as f:
         src = f.read()
     tree = ast.parse(src, filename=path)
