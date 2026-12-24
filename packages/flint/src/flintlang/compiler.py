@@ -2538,7 +2538,8 @@ def build_ext(cpp, modname):
 
 def pch():
     with open(RUNTIME, "rb") as f:
-        h = hashlib.sha1(f.read() + " ".join([CXX, RUNTIME] + CXXFLAGS).encode()).hexdigest()[:12]  # clang pins the header path
+        # clang pins the header's path and mtime, so a touched (even unchanged) header needs a new PCH
+        h = hashlib.sha1(f.read() + " ".join([CXX, RUNTIME, str(os.stat(RUNTIME).st_mtime_ns)] + CXXFLAGS).encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     p = os.path.join(CACHE, f"flint-{h}.pch")
     if not os.path.exists(p):
