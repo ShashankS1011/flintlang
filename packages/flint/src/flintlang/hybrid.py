@@ -218,10 +218,11 @@ class Hybrid:
             try:
                 return impl(*args)
             except RuntimeError as e:
-                if str(e) != "__flint_fallback__":
+                if not str(e).startswith("__flint_fallback__"):
                     raise
                 hybrid.replay_stdin()
-                hybrid.report[(name, sig)] = "native, but this call fell back to python (an int outgrew 64 bits)"
+                why = str(e).partition(": ")[2] or "unknown"
+                hybrid.report[(name, sig)] = f"native, but a call fell back to python ({why})"
                 return fn(*args)
         call.__name__ = name
         call.__wrapped__ = fn

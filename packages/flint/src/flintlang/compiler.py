@@ -1357,7 +1357,9 @@ class Compiler:
                 conv, call_args = [], []
                 for i, p in enumerate(fn.params):
                     ct = self.ct(fn.ptv[p])
-                    conv.append(f"{ct} a{i}{{}}; if (!from_py(PyTuple_GET_ITEM(args, {i}), a{i})) return fallback();")
+                    conv.append(f"{ct} a{i}{{}}; if (!from_py(PyTuple_GET_ITEM(args, {i}), a{i})) "
+                                f"return fallback(\"argument '{p}' holds a value with no exact native form "
+                                f"(non-ASCII text, mixed types, or an int past 64 bits)\");")
                     call_args.append(f"a{i}")
                 call = f"f_{name}({', '.join(call_args)})"
                 if fn.returns_value and kind(fn.ret) != "none":
@@ -1365,13 +1367,13 @@ class Compiler:
                 else:
                     run = f"{call}; flush_out(); Py_RETURN_NONE;"
                 out.append(f"static PyObject* w_{name}(PyObject*, PyObject* args) {{")
-                out.append(f'  if (PyTuple_GET_SIZE(args) != {len(fn.params)}) return fallback();')
+                out.append(f'  if (PyTuple_GET_SIZE(args) != {len(fn.params)}) return fallback("wrong number of arguments");')
                 out.append("  try {")
                 out.append("    " + " ".join(conv))
                 out.append(f"    {run}")
                 out.append("  } catch (FlintRaise& e) {")
                 out.append('    g_out.clear();')
-                out.append('    if (std::string(e.kind) == "FlintOverflow") return fallback();')
+                out.append('    if (std::string(e.kind) == "FlintOverflow") return fallback("an int outgrew 64 bits");')
                 out.append("    PyErr_SetString(py_exc(e.kind), e.msg.c_str()); return nullptr;")
                 out.append("  } catch (PyFail&) { g_out.clear(); return nullptr; }")
                 out.append("}")
@@ -2433,7 +2435,9 @@ def to_cpp(path):
 
 
 FALLBACK = """// A value did not fit the compiled signature, or an int outgrew 64 bits: CPython runs this call instead.
-static PyObject* fallback() { PyErr_SetString(PyExc_RuntimeError, "__flint_fallback__"); return nullptr; }
+static PyObject* fallback(const char* why) {
+  PyErr_SetString(PyExc_RuntimeError, (std::string("__flint_fallback__: ") + why).c_str()); return nullptr;
+}
 """
 
 

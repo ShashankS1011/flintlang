@@ -47,3 +47,30 @@ def test_mutating_function_stays_python(tmp_path):
     """)
     xs = [1, 2]
     assert m.fill(xs) == 2 and xs == [0, 0]
+
+
+def test_fallback_reports_the_real_reason(tmp_path):
+    m = load(tmp_path, """
+        from flintlang import jit
+
+        @jit
+        def upper_count(words: list[str]) -> int:
+            n = 0
+            for w in words:
+                for c in w:
+                    if c.isupper():
+                        n += 1
+            return n
+
+        @jit
+        def square_sum(xs: list[int]) -> int:
+            s = 0
+            for x in xs:
+                s += x * x
+            return s
+    """)
+    assert m.upper_count(["A", "É"]) == 2           # first element is ASCII, so it tries native and falls back
+    assert m.square_sum([3, 2**40]) == 9 + 2**80
+    how = {name: v for (mod, name, sig), v in flintlang.jit_report().items() if mod == m.__name__}
+    assert "argument 'words'" in how["upper_count"]
+    assert "int outgrew 64 bits" in how["square_sum"]
