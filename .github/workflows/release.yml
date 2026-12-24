@@ -1,0 +1,53 @@
+name: release
+# Publishing a GitHub release tagged vX.Y.Z builds flintlang and nx-flint, checks the built wheels in a
+# fresh virtualenv, and uploads both to PyPI with Trusted Publishing (no API token). See RELEASING.md.
+on:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Tag matches both package versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          for p in packages/flint packages/nx-flint; do
+            v=$(sed -n 's/^version = "\(.*\)"/\1/p' $p/pyproject.toml)
+            [ "$v" = "$tag" ] || { echo "$p is version $v, the tag is $GITHUB_REF_NAME"; exit 1; }
+          done
+      - run: uv build packages/flint --out-dir dist
+      - run: uv build packages/nx-flint --out-dir dist
+      - name: The wheels work in a fresh virtualenv
+        run: |
+          uv venv --python 3.13 /tmp/fresh
+          uv pip install --python /tmp/fresh/bin/python dist/*.whl
+          cd /tmp
+          printf 'import sys\nt = 0\nfor line in sys.stdin:\n    t += int(line)\nprint(t, {3, 1, 2})\n' > smoke.py
+          test "$(printf '1\n2\n' | /tmp/fresh/bin/flint run smoke.py)" = "3 {1, 2, 3}"
+          /tmp/fresh/bin/flint build smoke.py -o smoke && test "$(printf '5\n' | ./smoke)" = "5 {1, 2, 3}"
+          /tmp/fresh/bin/python -I -c "
+          import networkx as nx, flintlang
+          G = nx.karate_club_graph()
+          assert nx.betweenness_centrality(G, backend='flint') == nx.betweenness_centrality(G)
+          assert set(flintlang.jit_report().values()) == {'native'}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      id-token: write  # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Python syntax compiled to native code, with a CPython fallback for everything else"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Aseem Khandekar" }]
 readme = "README.md"
 
