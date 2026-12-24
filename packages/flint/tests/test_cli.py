@@ -1,4 +1,5 @@
 """`flint run` on programs that fail or exit: same exit code and error as CPython, without Flint's own frames."""
+import os
 import subprocess
 import sys
 
@@ -117,3 +118,49 @@ def test_errors_match_python(tmp_path, expr):
                                   "math.pow(10, 400 * n)", "math.acos(2 * n)"])
 def test_math_errors_match_python(tmp_path, expr):
     test_errors_match_python(tmp_path, expr)
+
+
+def run_reported(path):
+    return subprocess.run([sys.executable, "-m", "flintlang", "run", str(path)], capture_output=True,
+                          text=True, timeout=300, env={**os.environ, "FLINT_REPORT": "1"})
+
+
+def test_hot_loop_outlined_when_main_cannot_compile_whole(tmp_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "programs", "hybrid_loop_outline.py")
+    want = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=120)
+    got = run_reported(path)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == want.stdout
+    assert "main loop at line 9(int, int) -> native (outlined loop)" in got.stderr
+
+
+def test_loop_mutating_python_list_stays_python(tmp_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "programs", "hybrid_loop_unsafe.py")
+    want = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=120)
+    got = run_reported(path)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == want.stdout == "1001 999 499500\n"
+    assert "main loop at line 9(int, list[int]) -> python: loop changes a container it was given" in got.stderr
+
+
+def test_outlined_loop_overflow_falls_back_exactly(tmp_path):
+    src = ("def main():\n    x = 1\n    try:\n        n = 70\n    except ValueError:\n        n = 0\n"
+           "    for i in range(n):\n        x = x * 2\n    print(x)\n\n\nmain()\n")
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    got = run_reported(p)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == f"{2 ** 70}\n"
+    assert "main loop at line 7(int, int) -> native, but a call fell back to python" in got.stderr
+    assert "an int outgrew 64 bits" in got.stderr
+
+
+def test_loop_returning_from_function_is_not_outlined(tmp_path):
+    src = ("def main():\n    try:\n        n = 10\n    except ValueError:\n        n = 0\n"
+           "    for i in range(n):\n        if i == 3:\n            return i\n    return -1\n\n\nprint(main())\n")
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    got = run_reported(p)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == "3\n"
+    assert "main loop at line 6() -> python: loop returns from the function (loop not outlined)" in got.stderr
