@@ -2162,6 +2162,8 @@ class Compiler:
                 return f"((i64)({a}) >> {k})" if isinstance(op, ast.FloorDiv) else f"((i64)({a}) & {d - 1})"
             return f"fdiv_c((i64)({a}), (i64){d})" if isinstance(op, ast.FloorDiv) else f"fmod_c((i64)({a}), (i64){d})"
         if isinstance(op, ast.Div):
+            if ka in ("int", "bool") and kb in ("int", "bool"):
+                return f"idiv((i64)({a}), (i64)({b}))"
             return f"tdiv((double)({a}), (double)({b}))"
         if isinstance(op, ast.FloorDiv):
             return f"fdiv(({wide})({a}), ({wide})({b}))"
@@ -2248,6 +2250,14 @@ class Compiler:
         if isinstance(op, (ast.Is, ast.IsNot)):
             raise FlintError(l, "is / is not are not in Flint v0", "compare with == or check a length")
         ops = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
+        kl, kr = kind(self.t(l)), kind(self.t(r))
+        if {kl, kr} == {"int", "float"} and type(op) in ops:
+            want = {ast.Eq: "== 0", ast.NotEq: "!= 0", ast.Lt: "== -1", ast.LtE: "<= 0", ast.Gt: "== 1",
+                    ast.GtE: ">= 0"}[type(op)]
+            if isinstance(op, (ast.LtE, ast.GtE)):  # NaN (2) is never <= or >=
+                c = self.fresh("_c")
+                return f"([&]() {{ int {c} = cmp_if({a}, {b}); return {c} != 2 && {c} {want}; }}())"
+            return f"(cmp_if({a}, {b}) {want})"
         if isinstance(op, (ast.Eq, ast.NotEq)):
             # Comparing one character of a string with a one-character literal is a byte compare.
             for x, lit in ((l, r), (r, l)):
@@ -2576,9 +2586,7 @@ class Compiler:
                 return f"m_factorial({a[0]})"
             if f == "comb":
                 return f"m_comb({a[0]}, {a[1]})"
-            if f == "fabs":
-                return f"std::fabs((double)({a[0]}))"
-            return f"std::{f}({', '.join(f'(double)({x})' for x in a)})"
+            return f"m_{f}({', '.join(f'(double)({x})' for x in a)})"
         raise FlintError(n, f"{c}() is not available in Flint v0")
 
     def g_reduce(self, n, c, args, kw):

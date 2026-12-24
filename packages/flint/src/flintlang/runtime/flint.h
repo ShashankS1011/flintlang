@@ -912,6 +912,65 @@ inline double f_pow(double x, double y) {
   }
   return std::pow(x, y);
 }
+// math's float functions with CPython's math_1 rules: a NaN from a number, or an infinity from a
+// finite number, is "math domain error" (or "math range error" where the function can overflow).
+inline double m_check(double x, double r, bool can_overflow) {
+  if (std::isnan(r) && !std::isnan(x)) die("ValueError", "math domain error");
+  if (std::isinf(r) && std::isfinite(x)) die(can_overflow ? "OverflowError" : "ValueError", can_overflow ? "math range error" : "math domain error");
+  return r;
+}
+inline double m_sqrt(double x) { return m_check(x, std::sqrt(x), false); }
+inline double m_exp(double x) { return m_check(x, std::exp(x), true); }
+inline double m_log(double x) { if (x <= 0) die("ValueError", "math domain error"); return std::log(x); }
+inline double m_log(double x, double b) {
+  double num = m_log(x), den = m_log(b);
+  if (den == 0) die("ZeroDivisionError", "float division by zero");
+  return num / den;
+}
+inline double m_log2(double x) { if (x <= 0) die("ValueError", "math domain error"); return std::log2(x); }
+inline double m_log10(double x) { if (x <= 0) die("ValueError", "math domain error"); return std::log10(x); }
+inline double m_sin(double x) { return m_check(x, std::sin(x), false); }
+inline double m_cos(double x) { return m_check(x, std::cos(x), false); }
+inline double m_tan(double x) { return m_check(x, std::tan(x), false); }
+inline double m_asin(double x) { return m_check(x, std::asin(x), false); }
+inline double m_acos(double x) { return m_check(x, std::acos(x), false); }
+inline double m_atan(double x) { return std::atan(x); }
+inline double m_atan2(double y, double x) { return std::atan2(y, x); }
+inline double m_hypot(double x, double y) { return std::hypot(x, y); }
+inline double m_fabs(double x) { return std::fabs(x); }
+inline double m_pow(double x, double y) {  // math.pow: like **, but its own errors
+  if (std::isfinite(x) && std::isfinite(y)) {
+    double r = std::pow(x, y);
+    if (std::isnan(r)) die("ValueError", "math domain error");
+    if (std::isinf(r)) die(x == 0 ? "ValueError" : "OverflowError", x == 0 ? "math domain error" : "math range error");
+    return r;
+  }
+  return std::pow(x, y);
+}
+// int / int correctly rounded, as CPython does it, even when the ints do not fit a double exactly.
+inline double idiv(i64 a, i64 b) {
+  if (b == 0) die("ZeroDivisionError", "division by zero");
+  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a, ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  if (ua <= ((uint64_t)1 << 53) && ub <= ((uint64_t)1 << 53)) return (double)a / (double)b;
+  bool neg = (a < 0) != (b < 0);
+  if (ua == 0) return neg ? -0.0 : 0.0;
+  int sh = 127 - (63 - __builtin_clzll(ua));  // put ua's top bit at bit 127
+  unsigned __int128 n = (unsigned __int128)ua << sh, q = n / ub, r = n % ub;
+  q |= (r != 0);  // sticky bit: q has 64+ significant bits, far below double's rounding position
+  double d = std::ldexp((double)q, -sh);
+  return neg ? -d : d;
+}
+// int vs float compared exactly, as CPython does (2**53 + 1 != 2.0**53): -1, 0, 1, or 2 for NaN.
+inline int cmp_if(i64 a, double b) {
+  if (std::isnan(b)) return 2;
+  if (b >= 9223372036854775808.0) return -1;
+  if (b < -9223372036854775808.0) return 1;
+  double fl = std::floor(b);
+  i64 bi = (i64)fl;
+  if (a != bi) return a < bi ? -1 : 1;
+  return fl == b ? 0 : -1;
+}
+inline int cmp_if(double a, i64 b) { int c = cmp_if(b, a); return c == 2 ? 2 : -c; }
 inline i64 isqrt(i64 n) {
   if (n < 0) die("ValueError", "isqrt() argument must be nonnegative");
   i64 r = (i64)std::sqrt((double)n);

@@ -109,3 +109,10 @@ def test_errors_match_python(tmp_path, expr):
     assert got.returncode == want.returncode == 1
     assert got.stdout == want.stdout
     assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]
+
+
+@pytest.mark.parametrize("expr", ["math.sqrt(-n)", "math.log(0 * n)", "math.log(-n)", "math.exp(1000 * n)",
+                                  "math.log(5, n)", "math.tan(float('inf') * n)", "math.pow(0, -n)",
+                                  "math.pow(10, 400 * n)", "math.acos(2 * n)"])
+def test_math_errors_match_python(tmp_path, expr):
+    test_errors_match_python(tmp_path, expr)
