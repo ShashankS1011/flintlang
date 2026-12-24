@@ -1224,13 +1224,16 @@ class Compiler:
             if m in ("split", "splitlines", "rsplit"):
                 return mk("list", mk("str"))
             if m in ("strip", "lstrip", "rstrip", "lower", "upper", "replace", "decode", "encode", "capitalize",
-                     "zfill", "title", "swapcase"):
+                     "zfill", "title", "swapcase", "ljust", "rjust", "center", "removeprefix", "removesuffix",
+                     "expandtabs", "casefold"):
                 return mk("str")
             if m in ("startswith", "endswith", "isalpha", "isdigit", "isalnum", "isspace", "islower", "isupper",
-                     "isnumeric", "isdecimal"):
+                     "isnumeric", "isdecimal", "istitle", "isascii", "isidentifier", "isprintable"):
                 return mk("bool")
-            if m in ("find", "rfind", "index", "count"):
+            if m in ("find", "rfind", "index", "rindex", "count"):
                 return mk("int")
+            if m in ("partition", "rpartition"):
+                return mk("tuple", mk("str"), mk("str"), mk("str"))
             if m == "join":
                 el = self.i_iter(args[0])
                 if el is not None and kind(el) not in (None, "str"):
@@ -2379,7 +2382,7 @@ class Compiler:
 
     def g_method(self, n, k, m, recv, args, kw):
         G = lambda i: self.g(args[i])  # noqa: E731
-        a = ", ".join(G(i) for i in range(len(args)))
+        a = ", ".join(G(i) for i in range(len(args)) if not (isinstance(args[i], ast.Constant) and args[i].value is None))
         if k == "list":
             if m == "sort":
                 rev = self.g(kw["reverse"]) if "reverse" in kw else "false"
@@ -2393,10 +2396,13 @@ class Compiler:
                 return f"{recv}.pop({a})"
             return f"{recv}.{m}({a})"
         if k == "str":
-            if m == "split":
-                if not args or (isinstance(args[0], ast.Constant) and args[0].value is None):
-                    return f"s_split({recv})"
-                return f"s_split({recv}, {a})"
+            if m in ("split", "rsplit"):
+                nosep = not args or (isinstance(args[0], ast.Constant) and args[0].value is None)
+                limit = f", {G(1)}" if len(args) > 1 else ""
+                if nosep:
+                    return f"s_split({recv})" if m == "split" and not limit else \
+                        f"s_{'split_ws' if m == 'split' else 'rsplit'}({recv}{limit or ', -1'})"
+                return f"s_{m}({recv}, {G(0)}{limit})"
             if m in ("decode", "encode"):
                 return recv
             if m == "join":

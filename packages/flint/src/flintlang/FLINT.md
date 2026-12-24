@@ -26,8 +26,10 @@ native code. Do not micro-optimise: no `bytearray` tricks, no slice-assignment s
   (`key`, `reverse`), `min`, `max`, `sum`, `any`, `all`, `abs`, `map`, `int`, `float`, `str`, `bool`,
   `ord`, `chr`, `divmod`, `pow`, `round`, `iter`, `next`, `list`, `set`, `dict`.
 - Methods: list `append pop extend insert sort reverse index count remove copy clear`;
-  str `split strip lstrip rstrip lower upper replace join startswith endswith find rfind count
-  isalpha isdigit isalnum isspace islower isupper splitlines zfill`; dict `get(k, default) items keys
+  str `split rsplit strip lstrip rstrip lower upper casefold capitalize title swapcase replace join
+  startswith endswith removeprefix removesuffix find rfind index rindex count partition rpartition
+  ljust rjust center zfill expandtabs splitlines isalpha isdigit isalnum isspace islower isupper
+  istitle isnumeric isdecimal isascii isidentifier isprintable`; dict `get(k, default) items keys
   values setdefault pop update most_common`; set `add discard remove update`; deque `append
   appendleft popleft pop`.
 - Modules: `sys` (`sys.argv`, `sys.stdin.read()`, `sys.stdin.readline()`, `for line in sys.stdin`,

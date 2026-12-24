@@ -683,6 +683,8 @@ inline void putr(std::string& o, Str s) {
     if (c == q || c == '\\') { o += '\\'; o += c; }
     else if (c == '\n') o += "\\n";
     else if (c == '\t') o += "\\t";
+    else if (c == '\r') o += "\\r";
+    else if ((unsigned char)c < 32 || c == 127) { char b[5]; snprintf(b, sizeof b, "\\x%02x", (unsigned char)c); o += b; }
     else o += c;
   }
   o += q;
@@ -899,7 +901,7 @@ inline Str read_line() {
   if (l.n && l.p[l.n - 1] == '\r') l.n--;
   return l;
 }
-List<Str> s_splitlines(Str s);
+inline List<Str> s_splitlines(Str s, bool keepends = false);
 inline List<Str> read_lines() { List<Str> r; while (has_line()) r.append(read_line_nl()); return r; }
 
 // ---------- files: read mode loads the whole file; write mode buffers until close
@@ -955,7 +957,8 @@ inline File f_open(Str path, Str mode) {
 
 // ---------- string methods
 
-struct WsTab { bool t[256]; constexpr WsTab() : t() { t[(int)' '] = t[(int)'\n'] = t[(int)'\t'] = t[(int)'\r'] = t[11] = t[12] = true; } };
+// Python's whitespace among ASCII: space, \t \n \v \f \r and the separators \x1c-\x1f.
+struct WsTab { bool t[256]; constexpr WsTab() : t() { t[(int)' '] = t[(int)'\n'] = t[(int)'\t'] = t[(int)'\r'] = t[11] = t[12] = t[0x1c] = t[0x1d] = t[0x1e] = t[0x1f] = true; } };
 inline constexpr WsTab g_ws{};
 inline bool isws(char c) { return g_ws.t[(unsigned char)c]; }
 inline List<Str> s_split(Str s) {
@@ -987,15 +990,68 @@ inline List<Str> s_split(Str s, Str sep, i64 maxsplit = -1) {
   r.v->push_back(Str(s.p + i, s.n - i));
   return r;
 }
-inline List<Str> s_splitlines(Str s) {
+// Whitespace split with a limit: the unsplit rest keeps its trailing whitespace, as in Python.
+inline List<Str> s_split_ws(Str s, i64 maxsplit) {
+  List<Str> r;
+  const char* p = s.p;
+  const char* e = s.p + s.n;
+  while (true) {
+    while (p < e && isws(*p)) p++;
+    if (p >= e) break;
+    if (maxsplit == 0) { r.v->push_back(Str(p, e - p)); break; }
+    const char* q = p;
+    while (q < e && !isws(*q)) q++;
+    r.v->push_back(Str(p, q - p));
+    p = q;
+    if (maxsplit > 0) maxsplit--;
+  }
+  return r;
+}
+inline List<Str> s_rsplit(Str s, i64 maxsplit = -1) {
+  List<Str> r;
+  const char* p = s.p;
+  const char* e = s.p + s.n;
+  while (true) {
+    while (e > p && isws(e[-1])) e--;
+    if (e <= p) break;
+    if (maxsplit == 0) { r.v->push_back(Str(p, e - p)); break; }
+    const char* q = e;
+    while (q > p && !isws(q[-1])) q--;
+    r.v->push_back(Str(q, e - q));
+    e = q;
+    if (maxsplit > 0) maxsplit--;
+  }
+  std::reverse(r.v->begin(), r.v->end());
+  return r;
+}
+inline i64 s_rfind(Str s, Str sub);
+inline List<Str> s_rsplit(Str s, Str sep, i64 maxsplit = -1) {
+  if (sep.n == 0) die("ValueError", "empty separator");
+  List<Str> r;
+  i64 i = s.n;
+  while (maxsplit != 0) {
+    i64 j = s_rfind(Str(s.p, i), sep);
+    if (j < 0) break;
+    r.v->push_back(Str(s.p + j + sep.n, i - j - sep.n));
+    i = j;
+    if (maxsplit > 0) maxsplit--;
+  }
+  r.v->push_back(Str(s.p, i));
+  std::reverse(r.v->begin(), r.v->end());
+  return r;
+}
+// Line boundaries among ASCII: \n, \r, \r\n, \v, \f, \x1c, \x1d, \x1e.
+inline bool is_linebreak(char c) { return c == '\n' || c == '\r' || c == 11 || c == 12 || c == 0x1c || c == 0x1d || c == 0x1e; }
+inline List<Str> s_splitlines(Str s, bool keepends) {
   List<Str> r;
   i64 i = 0;
   while (i < s.n) {
     i64 j = i;
-    while (j < s.n && s.p[j] != '\n' && s.p[j] != '\r') j++;
-    r.v->push_back(Str(s.p + i, j - i));
-    if (j < s.n && s.p[j] == '\r' && j + 1 < s.n && s.p[j + 1] == '\n') j++;
-    i = j + 1;
+    while (j < s.n && !is_linebreak(s.p[j])) j++;
+    i64 eol = j;
+    if (j < s.n) j += (s.p[j] == '\r' && j + 1 < s.n && s.p[j + 1] == '\n') ? 2 : 1;
+    r.v->push_back(Str(s.p + i, (keepends ? j : eol) - i));
+    i = j;
   }
   return r;
 }
@@ -1019,11 +1075,48 @@ template <class F> bool s_all(Str s, F f) { if (!s.n) return false; for (i64 i =
 inline bool s_isalpha(Str s) { return s_all(s, isalpha); }
 inline bool s_isdigit(Str s) { return s_all(s, isdigit); }
 inline bool s_isalnum(Str s) { return s_all(s, isalnum); }
-inline bool s_isspace(Str s) { return s_all(s, isspace); }
+inline bool s_isspace(Str s) { return s_all(s, [](unsigned char c) { return isws((char)c); }); }
+inline bool s_isascii(Str s) { for (i64 i = 0; i < s.n; i++) if ((unsigned char)s.p[i] >= 128) return false; return true; }
+inline bool s_isprintable(Str s) { for (i64 i = 0; i < s.n; i++) if (s.p[i] < 32 || s.p[i] > 126) return false; return true; }
+inline bool s_isidentifier(Str s) {
+  if (!s.n || !(isalpha((unsigned char)s.p[0]) || s.p[0] == '_')) return false;
+  for (i64 i = 1; i < s.n; i++) if (!(isalnum((unsigned char)s.p[i]) || s.p[i] == '_')) return false;
+  return true;
+}
+// Uppercase only after uncased characters, lowercase only after cased ones, and at least one cased.
+inline bool s_istitle(Str s) {
+  bool cased = false, prev = false;
+  for (i64 i = 0; i < s.n; i++) {
+    int c = (unsigned char)s.p[i];
+    if (isupper(c)) { if (prev) return false; prev = cased = true; }
+    else if (islower(c)) { if (!prev) return false; prev = cased = true; }
+    else prev = false;
+  }
+  return cased;
+}
 inline bool s_islower(Str s) { bool any = false; for (i64 i = 0; i < s.n; i++) { if (isupper((unsigned char)s.p[i])) return false; any |= islower((unsigned char)s.p[i]) != 0; } return any; }
 inline bool s_isupper(Str s) { bool any = false; for (i64 i = 0; i < s.n; i++) { if (islower((unsigned char)s.p[i])) return false; any |= isupper((unsigned char)s.p[i]) != 0; } return any; }
 inline bool s_startswith(Str s, Str p) { return p.n <= s.n && memcmp(s.p, p.p, (size_t)p.n) == 0; }
 inline bool s_endswith(Str s, Str p) { return p.n <= s.n && memcmp(s.p + s.n - p.n, p.p, (size_t)p.n) == 0; }
+// CPython's tailmatch: end is clamped, start is not, so a start past the end never matches.
+inline bool s_tailmatch(Str s, Str p, i64 a, i64 b, bool tail) {
+  i64 n = s.n;
+  if (b > n) b = n; else if (b < 0) { b += n; if (b < 0) b = 0; }
+  if (a < 0) { a += n; if (a < 0) a = 0; }
+  if (b - p.n < a) return false;
+  if (!p.n) return true;
+  return memcmp(s.p + (tail ? b - p.n : a), p.p, (size_t)p.n) == 0;
+}
+inline bool s_startswith(Str s, Str p, i64 a, i64 b = INT64_MAX) { return s_tailmatch(s, p, a, b, false); }
+inline bool s_endswith(Str s, Str p, i64 a, i64 b = INT64_MAX) { return s_tailmatch(s, p, a, b, true); }
+template <class... Ts> bool s_startswith(Str s, const std::tuple<Ts...>& t, i64 a = 0, i64 b = INT64_MAX) {
+  return std::apply([&](const auto&... p) { return (s_tailmatch(s, p, a, b, false) || ...); }, t);
+}
+template <class... Ts> bool s_endswith(Str s, const std::tuple<Ts...>& t, i64 a = 0, i64 b = INT64_MAX) {
+  return std::apply([&](const auto&... p) { return (s_tailmatch(s, p, a, b, true) || ...); }, t);
+}
+inline Str s_removeprefix(Str s, Str p) { return s_startswith(s, p) ? Str(s.p + p.n, s.n - p.n) : s; }
+inline Str s_removesuffix(Str s, Str p) { return p.n && s_endswith(s, p) ? Str(s.p, s.n - p.n) : s; }
 inline i64 s_find(Str s, Str sub) {
   if (!sub.n) return 0;
   const char* f = (const char*)memmem(s.p, (size_t)s.n, sub.p, (size_t)sub.n);
@@ -1071,6 +1164,51 @@ inline i64 s_count(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
   s_bounds(s.n, a, b);
   return a > b ? 0 : s_count(Str(s.p + a, b - a), sub);
 }
+inline i64 s_rindex(Str s, Str sub) { i64 r = s_rfind(s, sub); if (r < 0) die("ValueError", "substring not found"); return r; }
+inline i64 s_rindex(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
+  i64 r = s_rfind(s, sub, a, b); if (r < 0) die("ValueError", "substring not found"); return r;
+}
+inline std::tuple<Str, Str, Str> s_partition(Str s, Str sep) {
+  if (!sep.n) die("ValueError", "empty separator");
+  i64 i = s_find(s, sep);
+  if (i < 0) return {s, Str(), Str()};
+  return {Str(s.p, i), sep, Str(s.p + i + sep.n, s.n - i - sep.n)};
+}
+inline std::tuple<Str, Str, Str> s_rpartition(Str s, Str sep) {
+  if (!sep.n) die("ValueError", "empty separator");
+  i64 i = s_rfind(s, sep);
+  if (i < 0) return {Str(), Str(), s};
+  return {Str(s.p, i), sep, Str(s.p + i + sep.n, s.n - i - sep.n)};
+}
+inline char fillchar(Str f) {
+  if (f.n != 1) die("TypeError", "The fill character must be exactly one character long");
+  return f.p[0];
+}
+inline Str s_pad(Str s, i64 left, i64 right, char f) {
+  std::string o((size_t)left, f);
+  o.append(s.p, (size_t)s.n);
+  o.append((size_t)right, f);
+  return mkstr(o);
+}
+inline Str s_ljust(Str s, i64 w, Str f = Str(" ", 1)) { char c = fillchar(f); return w <= s.n ? s : s_pad(s, 0, w - s.n, c); }
+inline Str s_rjust(Str s, i64 w, Str f = Str(" ", 1)) { char c = fillchar(f); return w <= s.n ? s : s_pad(s, w - s.n, 0, c); }
+inline Str s_center(Str s, i64 w, Str f = Str(" ", 1)) {
+  char c = fillchar(f);
+  if (w <= s.n) return s;
+  i64 marg = w - s.n, left = marg / 2 + (marg & w & 1);  // CPython's rounding for odd margins
+  return s_pad(s, left, marg - left, c);
+}
+inline Str s_expandtabs(Str s, i64 tab = 8) {
+  std::string o;
+  i64 col = 0;
+  for (i64 i = 0; i < s.n; i++) {
+    char c = s.p[i];
+    if (c == '\t') { if (tab > 0) { i64 k = tab - col % tab; o.append((size_t)k, ' '); col += k; } }
+    else { o += c; col = (c == '\n' || c == '\r') ? 0 : col + 1; }
+  }
+  return mkstr(o);
+}
+inline Str s_casefold(Str s);
 inline Str s_swapcase(Str s) {
   return s_map(s, [](int c) { return isupper(c) ? tolower(c) : islower(c) ? toupper(c) : c; });
 }
@@ -1085,12 +1223,19 @@ inline Str s_title(Str s) {
   return r;
 }
 inline bool s_isnumeric(Str s) { return s_isdigit(s); }
+inline Str s_casefold(Str s) { return s_lower(s); }
 inline bool s_isdecimal(Str s) { return s_isdigit(s); }
-inline Str s_replace(Str s, Str a, Str b) {
-  if (!a.n) return s;
+inline Str s_replace(Str s, Str a, Str b, i64 count = -1) {
   std::string o;
+  if (!a.n) {  // Python inserts b before every character and at the end
+    i64 i = 0;
+    for (; i <= s.n && count != 0; i++, count--) { o.append(b.p, (size_t)b.n); if (i < s.n) o += s.p[i]; }
+    if (i < s.n) o.append(s.p + i, (size_t)(s.n - i));
+    return mkstr(o);
+  }
   i64 i = 0;
-  while (true) {
+  while (count != 0) {
+    count--;
     const char* f = (const char*)memmem(s.p + i, (size_t)(s.n - i), a.p, (size_t)a.n);
     if (!f) break;
     o.append(s.p + i, f - (s.p + i));
