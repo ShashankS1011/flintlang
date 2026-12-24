@@ -2599,7 +2599,13 @@ def main(argv):
                 # Not compilable as a whole: run it in CPython with loop-heavy functions compiled natively.
                 if os.environ.get("FLINT_REPORT") == "1":
                     sys.stderr.write(f"flint: whole program stays hybrid ({path}:{e.line}: {e.msg})\n")
+                exe = None
+            if exe is None:
                 py = os.environ.get("FLINT_PYTHON", sys.executable)
+                if os.path.realpath(py) == os.path.realpath(sys.executable):
+                    from flintlang.hybrid import main as hybrid_main  # same interpreter: skip a second startup
+                    hybrid_main([path] + argv[2:])
+                    return 0
                 os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [SRC, os.environ.get("PYTHONPATH")]))
                 os.execv(py, [py, "-c", "import sys; from flintlang.hybrid import main; main(sys.argv[1:])", path] + argv[2:])
             os.execv(exe, [exe] + argv[2:])

@@ -20,6 +20,7 @@ import io
 import os
 import sys
 import sysconfig
+import traceback
 
 from flintlang import compiler as flintc
 
@@ -300,6 +301,14 @@ def main(argv):
     sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
     try:
         exec(compile(run_tree, path, "exec"), g)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException as e:  # noqa: BLE001 - print it as Python would, without Flint's own frames
+        tb = e.__traceback__
+        while tb is not None and tb.tb_frame.f_code.co_filename != path:
+            tb = tb.tb_next
+        traceback.print_exception(type(e), e, tb or e.__traceback__)
+        sys.exit(1)
     finally:
         sys.stdout.flush()
         if REPORT:
