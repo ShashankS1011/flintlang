@@ -14,13 +14,10 @@ Library code uses the same machinery through `@flintlang.jit`.
 import ast
 import builtins
 import hashlib
-import importlib.util
-import inspect
 import io
+import json
 import os
 import sys
-import sysconfig
-import traceback
 
 from flintlang import compiler as flintc
 
@@ -29,9 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MUTATORS = {"append", "extend", "insert", "pop", "remove", "sort", "reverse", "clear", "add", "discard",
             "update", "setdefault", "popleft", "appendleft", "__setitem__"}
 REPORT = os.environ.get("FLINT_REPORT") == "1"
-_RUNTIME_HASH = hashlib.sha1(open(flintc.RUNTIME, "rb").read() +
-                             open(os.path.join(HERE, "runtime", "flint_py.h"), "rb").read() +
-                             open(flintc.__file__, "rb").read()).hexdigest()[:8]
+_RUNTIME_HASH = flintc.version_hash()
 
 
 def type_sig(v):
@@ -128,9 +123,63 @@ def warn_once(msg):
         sys.stderr.write(msg + "\n")
 
 
+_headers = None
+
+
 def has_python_headers():
-    import sysconfig
-    return os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h"))
+    global _headers
+    if _headers is None:
+        import sysconfig
+        _headers = os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h"))
+    return _headers
+
+
+def inlinable(v):
+    """A global's value as source, if it is inlined into native code as a constant (else None)."""
+    return repr(v) if type(v) in (int, float, str, bool) and type_sig(v) else None
+
+
+class Decisions:
+    """What compiling each function of one source file gave last time, so a restart skips the analysis.
+
+    Keyed by the file (path, mtime, size), the Flint version and the Python version. An entry also
+    records the module globals the function's code reads and the constants inlined from them, so a
+    different global value means a fresh compile, never a stale extension.
+    """
+
+    def __init__(self, path):
+        self.data, self.file = {}, None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        key = f"{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{_RUNTIME_HASH}|{sys.version}"
+        self.file = os.path.join(flintc.CACHE, "hybrid-" + hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
+        try:
+            with open(self.file) as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            pass
+
+    def get(self, name, sig, g):
+        e = self.data.get(f"{name}{sig}")
+        if e is None or [inlinable(g[n]) if n in g else None for n in e["globals"]] != e["consts"]:
+            return None
+        return e["result"]
+
+    def put(self, name, sig, g, names, result):
+        if self.file is None:
+            return
+        self.data[f"{name}{sig}"] = {"globals": names, "consts": [inlinable(g[n]) if n in g else None for n in names],
+                                     "result": result}
+        try:
+            os.makedirs(flintc.CACHE, exist_ok=True)
+            tmp = f"{self.file}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.file)
+        except OSError:
+            pass
 
 
 def is_jit(d):
@@ -149,6 +198,7 @@ class Hybrid:
         self.globals = None
         self.stdin_data = None
         self.report = {}
+        self.decisions = Decisions(path)
 
     def stdin(self):
         if self.stdin_data is None:
@@ -175,6 +225,35 @@ class Hybrid:
             warn_once(f"flint: {sys.executable} has no Python.h, so nothing compiles natively and everything runs "
                       "in plain Python. Use a Python with development headers (python.org, Homebrew or uv).")
             return self.no(name, sig, "this Python has no development headers (Python.h)")
+        known = self.decisions.get(name, sig, self.globals)
+        if known is not None:
+            how, _, what = known.partition(":")
+            if how == "python":
+                return self.no(name, sig, what)
+            if os.path.exists(what):
+                return self.load(name, sig, what)
+        names = []
+        impl = self.analyse_and_build(name, sig, names)
+        if isinstance(impl, str):
+            self.decisions.put(name, sig, self.globals, names, "native:" + impl)
+            return self.load(name, sig, impl)
+        if impl is not None:  # a backend failure: not remembered, so it is reported again next time
+            return None
+        self.decisions.put(name, sig, self.globals, names, "python:" + self.report[(name, sig)][len("python: "):])
+        return None
+
+    def load(self, name, sig, so):
+        import importlib.util
+        modname = os.path.basename(so).split(".")[0]
+        spec = importlib.util.spec_from_file_location(modname, so)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.report[(name, sig)] = "native"
+        return getattr(m, name)
+
+    def analyse_and_build(self, name, sig, names):
+        """The extension's path, None if the function stays in Python, or False on a backend failure.
+        Fills `names` with the globals the compiled code reads."""
         fns = self.closure(name)
         by_name = {f.name: f for f in fns}
         # Only containers that come from Python matter: callees may change what the compiled code created itself.
@@ -187,9 +266,10 @@ class Hybrid:
                 return self.no(name, sig, f"{f.name}() rebinds a global")
         fn_names = {f.name for f in fns}
         consts = []
-        for gname in sorted({n.id for f in fns for n in ast.walk(f) if isinstance(n, ast.Name)} - fn_names):
+        names.extend(sorted({n.id for f in fns for n in ast.walk(f) if isinstance(n, ast.Name)} - fn_names))
+        for gname in names:
             v = self.globals.get(gname, None)
-            if gname in self.globals and type(v) in (int, float, str, bool) and type_sig(v):
+            if gname in self.globals and inlinable(v):
                 consts.append(ast.parse(f"{gname} = {v!r}").body[0])
         target = ast.parse(ast.unparse(self.defs[name])).body[0] if hasattr(ast, "unparse") else None
         if target is None:
@@ -202,6 +282,7 @@ class Hybrid:
         mod = ast.Module(body=list(self.imports) + consts + [target] + others, type_ignores=[])
         key = hashlib.sha1((ast.dump(mod) + _RUNTIME_HASH).encode()).hexdigest()[:16]
         modname = f"flx_{key}"
+        import sysconfig
         so = os.path.join(flintc.CACHE, modname + (sysconfig.get_config_var("EXT_SUFFIX") or ".so"))
         failed = os.path.join(flintc.CACHE, modname + ".unsupported")
         if os.path.exists(failed):  # same code, same Flint: it failed last time, so skip straight to Python
@@ -220,12 +301,9 @@ class Hybrid:
             # Unlike an unsupported construct, this is Flint's fault: say so even without FLINT_REPORT.
             warn_once(f"flint: internal error compiling {name}(); it runs in Python (please report it: "
                       f"https://github.com/okarin1511/flintlang/issues)\n  {str(e).splitlines()[0]}")
-            return self.no(name, sig, str(e).splitlines()[0])
-        spec = importlib.util.spec_from_file_location(modname, so)
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        self.report[(name, sig)] = "native"
-        return getattr(m, name)
+            self.no(name, sig, str(e).splitlines()[0])
+            return False
+        return so
 
     def no(self, name, sig, why):
         self.report[(name, sig)] = "python: " + why
@@ -269,6 +347,7 @@ def jit(fn):
     mod = sys.modules[fn.__module__]
     h = _modules.get(mod.__name__)
     if h is None:
+        import inspect
         path = inspect.getsourcefile(fn)
         with open(path) as f:
             h = _modules[mod.__name__] = Hybrid(path, ast.parse(f.read(), filename=path))
@@ -307,6 +386,7 @@ def main(argv):
         tb = e.__traceback__
         while tb is not None and tb.tb_frame.f_code.co_filename != path:
             tb = tb.tb_next
+        import traceback
         traceback.print_exception(type(e), e, tb or e.__traceback__)
         sys.exit(1)
     finally:

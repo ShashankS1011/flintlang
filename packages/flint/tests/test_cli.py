@@ -32,3 +32,17 @@ def test_changing_size_while_looping_stops_like_python(tmp_path):
         assert got.returncode == want.returncode == 1
         assert got.stdout == want.stdout
         assert want.stderr.splitlines()[-1] == got.stderr.splitlines()[-1]
+
+
+def test_restart_reuses_decisions_but_not_stale_constants(tmp_path):
+    # Hybrid (a class keeps it from compiling whole); f() compiles with the global N inlined.
+    src = ("import sys\n\nclass Box:\n    pass\n\nN = int(sys.argv[1])\n\n\ndef f(k):\n    t = 0\n"
+           "    for i in range(k):\n        t += i % N\n    return t\n\n\nprint(f(1000), Box.__name__)\n")
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    for arg in ["7", "7", "11", "7"]:
+        want = subprocess.run([sys.executable, str(p), arg], capture_output=True, text=True)
+        got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p), arg], capture_output=True, text=True,
+                             env={**__import__("os").environ, "FLINT_REPORT": "1"})
+        assert got.stdout == want.stdout
+        assert "f(int) -> native" in got.stderr

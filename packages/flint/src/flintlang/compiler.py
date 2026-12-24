@@ -16,7 +16,6 @@ clang at -O2 using a cached precompiled header.
 import ast
 import hashlib
 import os
-import subprocess
 import sys
 import time
 
@@ -26,6 +25,21 @@ RUNTIME = os.path.join(HERE, "runtime", "flint.h")
 CACHE = os.environ.get("FLINT_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "flint"))
 CXX = os.environ.get("FLINT_CXX", "clang++")
 CXXFLAGS = ["-std=c++20", "-O2", "-w", "-ffp-contract=off"]  # no fused multiply-add: same rounding as Python
+
+
+_version = None
+
+
+def version_hash():
+    """Changes whenever the compiler, the runtime or the hybrid runner changes."""
+    global _version
+    if _version is None:
+        h = hashlib.sha1()
+        for f in ("compiler.py", "hybrid.py", os.path.join("runtime", "flint.h"), os.path.join("runtime", "flint_py.h")):
+            with open(os.path.join(HERE, f), "rb") as fh:
+                h.update(fh.read())
+        _version = h.hexdigest()[:12]
+    return _version
 
 
 class FlintError(Exception):
@@ -2589,6 +2603,7 @@ def ext_cpp(tree, modname, exports):
 
 def build_ext(cpp, modname):
     """Compiles extension C++ against the running interpreter's headers; returns the .so path (cached)."""
+    import subprocess
     import sysconfig
     os.makedirs(CACHE, exist_ok=True)
     so = os.path.join(CACHE, f"{modname}{sysconfig.get_config_var('EXT_SUFFIX') or '.so'}")
@@ -2608,6 +2623,7 @@ def build_ext(cpp, modname):
 
 
 def pch():
+    import subprocess
     with open(RUNTIME, "rb") as f:
         # clang pins the header's path and mtime, so a touched (even unchanged) header needs a new PCH
         h = hashlib.sha1(f.read() + " ".join([CXX, RUNTIME, str(os.stat(RUNTIME).st_mtime_ns)] + CXXFLAGS).encode()).hexdigest()[:12]
@@ -2621,6 +2637,7 @@ def pch():
 
 
 def build(path, out):
+    import subprocess
     cpp = to_cpp(path)
     os.makedirs(CACHE, exist_ok=True)
     key = hashlib.sha1((cpp + open(RUNTIME).read()).encode()).hexdigest()[:16]
@@ -2686,6 +2703,7 @@ def init(target):
 
 def build_web(path, out, node=False):
     """Compiles to WebAssembly: out.js (an ES module factory) and out.wasm; with node=True a script that runs main."""
+    import subprocess
     cpp = to_cpp(path)
     if cpp.startswith('#include "flint_py.h"'):
         raise FlintError(type("N", (), {"lineno": 1, "col_offset": 0})(), "Python libraries are not available in --web builds")
@@ -2703,6 +2721,27 @@ def build_web(path, out, node=False):
         sys.stderr.write(f"{path}: internal error: emcc rejected generated code ({src})\n")
         sys.stderr.write("\n".join(r.stderr.splitlines()[:12]) + "\n")
         sys.exit(2)
+
+
+def run_memo(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return os.devnull
+    key = f"{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{version_hash()}|{CXX}"
+    return os.path.join(CACHE, "run-" + hashlib.sha1(key.encode()).hexdigest()[:16])
+
+
+def save_memo(memo, what):
+    if memo == os.devnull:
+        return
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(memo + f".{os.getpid()}", "w") as f:
+            f.write(what)
+        os.replace(memo + f".{os.getpid()}", memo)
+    except OSError:
+        pass
 
 
 def main(argv):
@@ -2725,17 +2764,35 @@ def main(argv):
             out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.splitext(path)[0]
         t0 = time.time()
         if cmd == "run":
+            # Remember, per source file version, whether it compiles whole, so a restart skips type inference.
+            memo = run_memo(path)
+            known = None
             try:
-                if to_cpp(path).startswith('#include "flint_py.h"'):
-                    # Values from Python libraries would all be dynamic objects; hybrid mode gives the hot
-                    # functions real native types instead.
-                    raise FlintError(type("N", (), {"lineno": 0, "col_offset": 0})(), "uses Python libraries")
-                exe = build(path, None)
-            except FlintError as e:
-                # Not compilable as a whole: run it in CPython with loop-heavy functions compiled natively.
+                with open(memo) as f:
+                    known = f.read().split("\t", 1)
+            except OSError:
+                pass
+            if known and known[0] == "native" and os.path.exists(known[1]):
+                os.execv(known[1], [known[1]] + argv[2:])
+            if known and known[0] == "hybrid":
                 if os.environ.get("FLINT_REPORT") == "1":
-                    sys.stderr.write(f"flint: whole program stays hybrid ({path}:{e.line}: {e.msg})\n")
+                    sys.stderr.write(f"flint: whole program stays hybrid ({known[1]})\n")
                 exe = None
+            else:
+                try:
+                    if to_cpp(path).startswith('#include "flint_py.h"'):
+                        # Values from Python libraries would all be dynamic objects; hybrid mode gives the hot
+                        # functions real native types instead.
+                        raise FlintError(type("N", (), {"lineno": 0, "col_offset": 0})(), "uses Python libraries")
+                    exe = build(path, None)
+                    save_memo(memo, f"native\t{exe}")
+                except FlintError as e:
+                    # Not compilable as a whole: run it in CPython with loop-heavy functions compiled natively.
+                    why = f"{path}:{e.line}: {e.msg}"
+                    if os.environ.get("FLINT_REPORT") == "1":
+                        sys.stderr.write(f"flint: whole program stays hybrid ({why})\n")
+                    save_memo(memo, f"hybrid\t{why}")
+                    exe = None
             if exe is None:
                 py = os.environ.get("FLINT_PYTHON", sys.executable)
                 if os.path.realpath(py) == os.path.realpath(sys.executable):
