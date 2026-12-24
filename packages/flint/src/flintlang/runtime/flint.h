@@ -595,8 +595,53 @@ inline i64 isqrt(i64 n) {
   while ((r + 1) * (r + 1) <= n) r++;
   return r;
 }
-inline i64 round_(double x) { return (i64)std::nearbyint(x); }
-inline double round_(double x, i64 n) { double p = std::pow(10.0, (double)n); return std::nearbyint(x * p) / p; }
+// round() as Python does it: on the exact binary value of x, ties to even. printf prints exact
+// decimals, so for n >= 0 it does the rounding; for n < 0 we round the exact digits by hand.
+inline i64 round_(double x) {
+  if (std::isnan(x)) die("ValueError", "cannot convert float NaN to integer");
+  double r = std::nearbyint(x);
+  if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) die("FlintOverflow", "int overflow");
+  return (i64)r;
+}
+inline double round_(double x, i64 n) {
+  if (!std::isfinite(x) || x == 0 || n > 330) return x;
+  std::vector<char> buf(400 + (n > 0 ? n : 0));
+  if (n >= 0) {
+    snprintf(buf.data(), buf.size(), "%.*f", (int)n, x);
+    return strtod(buf.data(), nullptr);
+  }
+  snprintf(buf.data(), buf.size(), "%.400f", std::fabs(x));  // exact: a double has at most ~330 integer digits
+  std::string d(buf.data());
+  size_t dot = d.find('.');
+  std::string ip = d.substr(0, dot), frac = d.substr(dot + 1);
+  i64 k = -n;
+  if (k > (i64)ip.size()) return x < 0 ? -0.0 : 0.0;
+  size_t cut = ip.size() - (size_t)k;
+  int digit = ip[cut] - '0';
+  bool rest = frac.find_first_not_of('0') != std::string::npos ||
+              ip.find_first_not_of('0', cut + 1) != std::string::npos;
+  std::string head = ip.substr(0, cut);
+  bool up = digit > 5 || (digit == 5 && (rest || (!head.empty() && (head.back() - '0') % 2 == 1)));
+  if (up) {
+    int i = (int)head.size() - 1;
+    while (i >= 0 && head[i] == '9') head[i--] = '0';
+    if (i < 0) head.insert(head.begin(), '1'); else head[i]++;
+  }
+  if (head.empty()) head = "0";
+  double r = strtod((head + std::string((size_t)k, '0')).c_str(), nullptr);
+  return x < 0 ? -r : r;
+}
+inline i64 round_(i64 x) { return x; }
+inline i64 round_(i64 x, i64 n) {  // ints stay ints; ties go to the even multiple, as in Python
+  if (n >= 0) return x;
+  if (n < -18) return 0;
+  i64 p = 1;
+  for (i64 i = 0; i < -n; i++) p *= 10;
+  i64 q = x / p, r = x % p;
+  if (r < 0) { r += p; q--; }
+  if (2 * r > p || (2 * r == p && (q & 1))) q++;
+  return ck_mul(q, p);
+}
 inline i64 iabs(i64 x) { return x < 0 ? -x : x; }
 inline double iabs(double x) { return std::fabs(x); }
 

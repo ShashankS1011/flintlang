@@ -1088,10 +1088,10 @@ class Compiler:
             ts = [A(i) for i in range(nargs)]
             return mk("float") if any(kind(t) == "float" for t in ts) else mk("int")
         if c == "round":
-            A(0)
+            t0 = A(0)
             if nargs > 1:
                 A(1)
-                return mk("float")
+                return mk("int") if kind(t0) == "int" else mk("float")
             return mk("int")
         if c in ("exit", "quit", "sys.exit"):
             if nargs:
