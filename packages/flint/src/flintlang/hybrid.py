@@ -135,8 +135,26 @@ def has_python_headers():
 
 
 def inlinable(v):
-    """A global's value as source, if it is inlined into native code as a constant (else None)."""
-    return repr(v) if type(v) in (int, float, str, bool) and type_sig(v) else None
+    """A global's value as source, if it is inlined into native code as a constant (else None):
+    ints, floats, strs and bools, and tuples of them, which cannot change."""
+    if type(v) in (int, float, str, bool, tuple) and type_sig(v):
+        r = repr(v)
+        try:
+            if ast.literal_eval(r) == v:
+                return r
+        except (ValueError, SyntaxError):  # inf, nan
+            pass
+    return None
+
+
+def describe(v):
+    """Why a module global does not reach native code, for the hybrid report."""
+    if callable(v) and getattr(v, "__name__", None):
+        return "a function"
+    t = type(v).__name__
+    if type(v) in (list, dict, set):
+        return f"a {t}, which native code may not share with Python"
+    return f"a {t}"
 
 
 class Decisions:
@@ -199,6 +217,7 @@ class Hybrid:
         self.stdin_data = None
         self.report = {}
         self.decisions = Decisions(path)
+        self.deps = {}
 
     def stdin(self):
         if self.stdin_data is None:
@@ -231,24 +250,26 @@ class Hybrid:
             if how == "python":
                 return self.no(name, sig, what)
             if os.path.exists(what):
-                return self.load(name, sig, what)
+                return self.load(name, sig, what, self.decisions.data[f"{name}{sig}"]["globals"])
         names = []
         impl = self.analyse_and_build(name, sig, names)
         if isinstance(impl, str):
             self.decisions.put(name, sig, self.globals, names, "native:" + impl)
-            return self.load(name, sig, impl)
+            return self.load(name, sig, impl, names)
         if impl is not None:  # a backend failure: not remembered, so it is reported again next time
             return None
         self.decisions.put(name, sig, self.globals, names, "python:" + self.report[(name, sig)][len("python: "):])
         return None
 
-    def load(self, name, sig, so):
+    def load(self, name, sig, so, names):
         import importlib.util
         modname = os.path.basename(so).split(".")[0]
         spec = importlib.util.spec_from_file_location(modname, so)
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
         self.report[(name, sig)] = "native"
+        # The values inlined as constants: if Python rebinds one of these globals, recompile.
+        self.deps[(name, sig)] = [(n, self.globals[n]) for n in names if n in self.globals and inlinable(self.globals[n])]
         return getattr(m, name)
 
     def analyse_and_build(self, name, sig, names):
@@ -265,12 +286,14 @@ class Hybrid:
             if any(isinstance(n, ast.Global) for n in ast.walk(f)):
                 return self.no(name, sig, f"{f.name}() rebinds a global")
         fn_names = {f.name for f in fns}
-        consts = []
+        consts, known = [], {}
         names.extend(sorted({n.id for f in fns for n in ast.walk(f) if isinstance(n, ast.Name)} - fn_names))
         for gname in names:
             v = self.globals.get(gname, None)
             if gname in self.globals and inlinable(v):
-                consts.append(ast.parse(f"{gname} = {v!r}").body[0])
+                consts.append(ast.parse(f"{gname} = {inlinable(v)}").body[0])
+            elif gname in self.globals:
+                known[gname] = describe(v)
         target = ast.parse(ast.unparse(self.defs[name])).body[0] if hasattr(ast, "unparse") else None
         if target is None:
             return self.no(name, sig, "needs Python 3.9+")
@@ -280,23 +303,26 @@ class Hybrid:
         for f in [target] + others:
             f.decorator_list = []
         mod = ast.Module(body=list(self.imports) + consts + [target] + others, type_ignores=[])
-        key = hashlib.sha1((ast.dump(mod) + _RUNTIME_HASH).encode()).hexdigest()[:16]
+        key = hashlib.sha1((ast.dump(mod) + repr(sorted(known.items())) + _RUNTIME_HASH).encode()).hexdigest()[:16]
         modname = f"flx_{key}"
         import sysconfig
         so = os.path.join(flintc.CACHE, modname + (sysconfig.get_config_var("EXT_SUFFIX") or ".so"))
         failed = os.path.join(flintc.CACHE, modname + ".unsupported")
+        def where(line, msg):  # the cached line is relative to the def, which may sit elsewhere in this file
+            return f"line {int(line) + self.defs[name].lineno}: {msg}" if line != "" else msg
         if os.path.exists(failed):  # same code, same Flint: it failed last time, so skip straight to Python
             with open(failed) as f:
-                return self.no(name, sig, f.read())
+                line, _, msg = f.read().partition("\t")
+            return self.no(name, sig, where(line, msg))
         try:
             if not os.path.exists(so):
-                so = flintc.build_ext(flintc.ext_cpp(mod, modname, [name]), modname)
+                so = flintc.build_ext(flintc.ext_cpp(mod, modname, [name], known), modname)
         except flintc.FlintError as e:
-            why = f"line {e.line + self.defs[name].lineno - target.lineno}: {e.msg}" if e.line else e.msg
+            line = str(e.line - target.lineno) if e.line else ""
             os.makedirs(flintc.CACHE, exist_ok=True)
             with open(failed, "w") as f:
-                f.write(why)
-            return self.no(name, sig, why)
+                f.write(f"{line}\t{e.msg}")
+            return self.no(name, sig, where(line, e.msg))
         except Exception as e:  # noqa: BLE001 - a backend failure must not break the program
             # Unlike an unsupported construct, this is Flint's fault: say so even without FLINT_REPORT.
             warn_once(f"flint: internal error compiling {name}(); it runs in Python (please report it: "
@@ -320,6 +346,10 @@ class Hybrid:
             if None in sig:
                 return fn(*args)
             impl = cache.get(sig, False)
+            if impl:
+                deps = hybrid.deps.get((name, sig))
+                if deps and any(hybrid.globals.get(n, deps) is not v for n, v in deps):
+                    impl = False  # a global it inlined was rebound: compile again for the new value
             if impl is False:
                 impl = cache[sig] = hybrid.compile(name, sig)
             if impl is None:

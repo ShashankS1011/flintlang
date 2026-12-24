@@ -46,3 +46,16 @@ def test_restart_reuses_decisions_but_not_stale_constants(tmp_path):
                              env={**__import__("os").environ, "FLINT_REPORT": "1"})
         assert got.stdout == want.stdout
         assert "f(int) -> native" in got.stderr
+
+
+def test_report_gives_the_real_reason_for_globals(tmp_path):
+    src = ("TABLE = {'x': 1}\n\n\ndef shout(s):\n    return s.upper()\n\n\ndef look(k):\n    t = 0\n"
+           "    for i in range(3):\n        t += TABLE[k]\n    return t\n\n\ndef apply_all(xs):\n    f = shout\n"
+           "    return [f(x) for x in xs]\n\n\nprint(look('x'), apply_all(['p']))\n")
+    (tmp_path / "prog.py").write_text(src)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(tmp_path / "prog.py")], capture_output=True,
+                         text=True, env={**__import__("os").environ, "FLINT_REPORT": "1"})
+    assert got.stdout == "3 ['P']\n"
+    assert "look(str) -> python: line 11: reads global TABLE (a dict" in got.stderr
+    assert "apply_all(list[str]) -> python: line 16: shout is a function" in got.stderr
+    assert "not defined" not in got.stderr

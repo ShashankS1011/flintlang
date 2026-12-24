@@ -1634,6 +1634,11 @@ template <class K, class V> List<K> to_list(const Dict<K, V>& d) { return d.keys
 template <class T> List<T> to_list(const Set<T>& s) { return s.keys(); }
 template <class T> List<T> to_list(const Deque<T>& q) { List<T> r; r.v->assign(q.d->v.begin() + q.d->head, q.d->v.end()); return r; }
 inline List<Str> to_list(Str s) { return s_chars(s); }
+template <class T, class... Ts> List<T> to_list(const std::tuple<T, Ts...>& t) {
+  List<T> r;
+  std::apply([&](const auto&... x) { (r.append(x), ...); }, t);
+  return r;
+}
 template <class C> auto l_sorted(const C& c, bool rev) { auto l = to_list(c); l_sort(l, rev); return l; }
 template <class C, class F> auto l_sorted(const C& c, F key, bool rev) { auto l = to_list(c); l_sort(l, key, rev); return l; }
 template <class C> auto l_reversed(const C& c) { auto l = to_list(c); l.reverse(); return l; }

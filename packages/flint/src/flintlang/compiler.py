@@ -323,6 +323,7 @@ class Compiler:
         self.ext = None     # extension mode: (module name, [exported function names])
         self.pymods = {}    # local name -> Python module, e.g. np -> numpy
         self.pyfrom = {}    # local name -> (module, attr) from `from numpy import array`
+        self.known = {}     # hybrid: module globals that exist in Python but are not passed in -> what they are
 
     # ----- name resolution
 
@@ -648,8 +649,11 @@ class Compiler:
                 return mk("int")
             if c and c.startswith("string."):
                 return mk("str")
-            if n.id in self.fns:
+            if n.id in self.fns or self.known.get(n.id) == "a function":
                 raise FlintError(n, f"{n.id} is a function; Flint v0 only calls functions, it does not pass them around")
+            if n.id in self.known:
+                raise FlintError(n, f"reads global {n.id} ({self.known[n.id]}); only int, float, str and bool "
+                                    "globals, and tuples of them, reach native code")
             raise FlintError(n, f"name {n.id} is not defined")
         if isinstance(n, ast.Attribute):
             c = self.canonical(n)
@@ -1806,7 +1810,14 @@ class Compiler:
             self.g_dict_loop(tmp, i, out, ind)
             body(out, d + 1, f"{tmp}.d->keys[{i}]", arg(t, 0))
         elif k == "tuple":
-            raise FlintError(it, "looping over a tuple is not in Flint v0", "use a list: for x in [a, b, c]")
+            elts = arg_list(t)
+            el = self.ct(elts[0]) if elts else "i64"
+            if any(self.ct(e) != el for e in elts):
+                raise FlintError(it, "looping over a tuple of mixed types is not in Flint v0")
+            lst = self.fresh("_l")
+            out.append(f"{ind}List<{el}> {lst}{{{', '.join(f'std::get<{j}>({tmp})' for j in range(len(elts)))}}};")
+            out.append(f"{ind}for (i64 {i} = 0; {i} < len({lst}); {i}++) {{")
+            body(out, d + 1, f"({el}){lst}[{i}]", elts[0] if elts else mk("int"))
         elif k == "iter":
             out.append(f"{ind}while ({tmp}.i < len({tmp}.l)) {{")
             body(out, d + 1, f"{tmp}.next()", arg(t, 0))
@@ -2590,10 +2601,12 @@ static PyObject* fallback(const char* why) {
 """
 
 
-def ext_cpp(tree, modname, exports):
-    """C++ for a CPython extension exposing `exports` (top-level functions whose parameters are annotated)."""
+def ext_cpp(tree, modname, exports, known=None):
+    """C++ for a CPython extension exposing `exports` (top-level functions whose parameters are annotated).
+    `known` describes module globals that exist in Python but are not passed in, for error messages."""
     c = Compiler("<ext>")
     c.ext = (modname, exports)
+    c.known = known or {}
     for s in tree.body:
         if isinstance(s, ast.FunctionDef) and s.name in exports:
             s.flint_export = True
