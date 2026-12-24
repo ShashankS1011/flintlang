@@ -306,7 +306,9 @@ template <class T> void l_setslice(const List<T>& l, i64 lo, i64 hi, i64 step, c
   }
   if (j != data.size()) die("ValueError", "attempt to assign sequence of wrong size to extended slice");
 }
+inline i64 range_step(i64 s) { if (s == 0) die("ValueError", "range() arg 3 must not be zero"); return s; }
 template <class T> List<T> l_range(i64 a, i64 b, i64 s = 1) {
+  range_step(s);
   List<T> r;
   for (i64 i = a; s > 0 ? i < b : i > b; i += s) r.v->push_back(i);
   return r;
@@ -846,45 +848,123 @@ template <class T, class U> bool contains(const Deque<T>& q, const U& x) {
 
 inline i64 fdiv(i64 a, i64 b) {
   if (b == 0) die("ZeroDivisionError", "integer division or modulo by zero");
+  if (b == -1) return ck_neg(a);
   i64 q = a / b;
   if ((a % b != 0) && ((a < 0) != (b < 0))) q--;
   return q;
 }
 inline i64 fmod_(i64 a, i64 b) {
-  if (b == 0) die("ZeroDivisionError", "integer division or modulo by zero");
+  if (b == 0) die("ZeroDivisionError", "integer modulo by zero");
+  if (b == -1) return 0;  // INT64_MIN % -1 traps in C++
   i64 r = a % b;
   if (r != 0 && ((r < 0) != (b < 0))) r += b;
   return r;
 }
 inline i64 fmod_c(i64 a, i64 d) { i64 r = a % d; return r + ((r >> 63) & d); }
 inline i64 fdiv_c(i64 a, i64 d) { i64 q = a / d; return q - ((a % d) < 0); }
-inline double fdiv(double a, double b) { return std::floor(a / b); }
+// float // and % exactly as CPython's float_floor_div / float_rem (_float_div_mod).
 inline double fmod_(double a, double b) {
+  if (b == 0) die("ZeroDivisionError", "float modulo by zero");
   double r = std::fmod(a, b);
-  if (r != 0 && ((r < 0) != (b < 0))) r += b;
+  if (r) { if ((b < 0) != (r < 0)) r += b; }
+  else r = std::copysign(0.0, b);
   return r;
+}
+inline double fdiv(double a, double b) {
+  if (b == 0) die("ZeroDivisionError", "float floor division by zero");
+  double mod = std::fmod(a, b), div = (a - mod) / b;
+  if (mod && ((b < 0) != (mod < 0))) div -= 1.0;
+  double fd;
+  if (div) { fd = std::floor(div); if (div - fd > 0.5) fd += 1.0; }
+  else fd = std::copysign(0.0, a / b);
+  return fd;
 }
 inline double tdiv(double a, double b) {
   if (b == 0) die("ZeroDivisionError", "division by zero");
   return a / b;
 }
 inline i64 ipow(i64 b, i64 e) {
-  if (e < 0) die("ValueError", "negative integer exponent: use a float base");
+  if (e < 0) beyond_native("int ** negative int is a float");
   i64 r = 1;
-  while (e) { if (e & 1) r *= b; b *= b; e >>= 1; }
+  while (true) { if (e & 1) r = ck_mul(r, b); e >>= 1; if (!e) break; b = ck_mul(b, b); }
   return r;
 }
+inline i64 pymod128(__int128 x, i64 m) { i64 r = (i64)(x % m); return (r != 0 && ((r < 0) != (m < 0))) ? r + m : r; }
 inline i64 ipow(i64 b, i64 e, i64 m) {
-  i64 r = 1 % m;
-  b = fmod_(b, m);
-  while (e) { if (e & 1) r = (i64)((__int128)r * b % m); b = (i64)((__int128)b * b % m); e >>= 1; }
+  if (m == 0) die("ValueError", "pow() 3rd argument cannot be 0");
+  if (e < 0) beyond_native("pow() with a negative exponent and a modulus");
+  i64 r = pymod128(1, m);
+  b = pymod128(b, m);
+  while (e) { if (e & 1) r = pymod128((__int128)r * b, m); b = pymod128((__int128)b * b, m); e >>= 1; }
   return r;
+}
+// float ** float as CPython's float_pow: errors where Python raises, CPython for complex results.
+inline double f_pow(double x, double y) {
+  if (y == 0) return 1.0;
+  if (std::isnan(x)) return x;
+  if (std::isnan(y)) return x == 1.0 ? 1.0 : y;
+  if (std::isfinite(x) && std::isfinite(y)) {
+    if (x == 0 && y < 0) die("ZeroDivisionError", "0.0 cannot be raised to a negative power");
+    if (x < 0 && y != std::floor(y)) beyond_native("a negative float to a fractional power is a complex number");
+    double r = std::pow(x, y);
+    if (std::isinf(r)) die("OverflowError", "(34, 'Result too large')");
+    return r;
+  }
+  return std::pow(x, y);
 }
 inline i64 isqrt(i64 n) {
+  if (n < 0) die("ValueError", "isqrt() argument must be nonnegative");
   i64 r = (i64)std::sqrt((double)n);
-  while (r * r > n) r--;
-  while ((r + 1) * (r + 1) <= n) r++;
+  while ((__int128)r * r > n) r--;
+  while ((__int128)(r + 1) * (r + 1) <= n) r++;
   return r;
+}
+inline i64 sh_l(i64 a, i64 n) {
+  if (n < 0) die("ValueError", "negative shift count");
+  if (a == 0) return 0;
+  if (n >= 63 || ((a << n) >> n) != a) int_overflow();
+  return a << n;
+}
+inline i64 sh_r(i64 a, i64 n) {
+  if (n < 0) die("ValueError", "negative shift count");
+  return n >= 63 ? (a < 0 ? -1 : 0) : a >> n;
+}
+// int(x) of a float: truncates; past 64 bits the value moves to CPython.
+inline i64 f2i(double x) {
+  if (std::isnan(x)) die("ValueError", "cannot convert float NaN to integer");
+  if (std::isinf(x)) die("OverflowError", "cannot convert float infinity to integer");
+  if (!(x > -9223372036854775809.0 && x < 9223372036854775808.0)) int_overflow();
+  return (i64)x;
+}
+inline i64 f2i(i64 x) { return x; }
+inline i64 m_gcd(i64 a, i64 b) {
+  uint64_t x = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a, y = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  while (y) { uint64_t t = x % y; x = y; y = t; }
+  if (x > (uint64_t)INT64_MAX) int_overflow();
+  return (i64)x;
+}
+inline i64 m_lcm(i64 a, i64 b) {
+  if (a == 0 || b == 0) return 0;
+  i64 g = m_gcd(a, b);
+  __int128 r = (__int128)(a / g) * b;
+  if (r < 0) r = -r;
+  if (r > INT64_MAX) int_overflow();
+  return (i64)r;
+}
+inline i64 m_factorial(i64 n) {
+  if (n < 0) die("ValueError", "factorial() not defined for negative values");
+  i64 r = 1;
+  for (i64 i = 2; i <= n; i++) r = ck_mul(r, i);
+  return r;
+}
+inline i64 m_comb(i64 n, i64 k) {
+  if (n < 0) die("ValueError", "n must be a non-negative integer");
+  if (k < 0) die("ValueError", "k must be a non-negative integer");
+  if (k > n) return 0;
+  if (k > n - k) k = n - k;
+  __int128 r = 1;
+  for (i64 i = 1; i <= k; i++) { r = r * (n - k + i) / i; if (r > INT64_MAX) int_overflow(); }
+  return (i64)r;
 }
 // round() as Python does it: on the exact binary value of x, ties to even. printf prints exact
 // decimals, so for n >= 0 it does the rounding; for n < 0 we round the exact digits by hand.
@@ -1576,30 +1656,106 @@ inline Str chr_(i64 c) { if (c < 0 || c > 255) die("ValueError", "chr() arg not 
 inline i64 ord_(Str s) { if (s.n != 1) die("TypeError", "ord() expected a character"); return (unsigned char)s.p[0]; }
 inline List<Str> s_chars(Str s) { List<Str> r; r.v->reserve((size_t)s.n); for (i64 i = 0; i < s.n; i++) r.v->push_back(ch1((unsigned char)s.p[i])); return r; }
 
+// int(str) and float(str) with CPython's grammar: surrounding whitespace, a sign, single underscores
+// between digits, base prefixes; anything else is the same ValueError Python raises.
+[[noreturn]] inline void bad_literal(const char* what, Str s) {
+  std::string m(what);
+  putr(m, s);
+  die("ValueError", m.c_str());
+}
+inline int digit_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+  return 99;
+}
+inline i64 parse_int(Str s, i64 base) {
+  if (base != 0 && (base < 2 || base > 36)) die("ValueError", "int() base must be >= 2 and <= 36, or 0");
+  std::string what = "invalid literal for int() with base " + std::to_string(base) + ": ";
+  i64 i = 0, n = s.n;
+  while (i < n && isws(s.p[i])) i++;
+  while (n > i && isws(s.p[n - 1])) n--;
+  bool neg = false;
+  if (i < n && (s.p[i] == '-' || s.p[i] == '+')) neg = s.p[i++] == '-';
+  i64 b = base;
+  bool prefixed = false;
+  if (i + 1 < n && s.p[i] == '0') {
+    char x = (char)tolower(s.p[i + 1]);
+    i64 pb = x == 'x' ? 16 : x == 'o' ? 8 : x == 'b' ? 2 : 0;
+    if (pb && (base == 0 || base == pb)) { b = pb; i += 2; prefixed = true; }
+  }
+  if (b == 0) b = 10;
+  if (prefixed && i < n && s.p[i] == '_') i++;  // 0x_1f
+  if (i >= n) bad_literal(what.c_str(), s);
+  if (base == 0 && !prefixed && s.p[i] == '0') {  // base 0: no leading zeros except in 0 itself
+    for (i64 j = i; j < n; j++) if (s.p[j] != '0' && s.p[j] != '_') bad_literal(what.c_str(), s);
+  }
+  uint64_t v = 0;
+  bool prev_digit = false;
+  const uint64_t lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+  bool over = false;
+  for (; i < n; i++) {
+    char c = s.p[i];
+    if (c == '_') { if (!prev_digit) bad_literal(what.c_str(), s); prev_digit = false; continue; }
+    int d = digit_val(c);
+    if (d >= b) bad_literal(what.c_str(), s);
+    prev_digit = true;
+    if (!over && (v > (lim - (uint64_t)d) / (uint64_t)b)) over = true;
+    if (!over) v = v * (uint64_t)b + (uint64_t)d;
+  }
+  if (!prev_digit) bad_literal(what.c_str(), s);
+  if (over) int_overflow();
+  return neg ? (i64)(0 - v) : (i64)v;
+}
 inline i64 parse_int(Str s) {
+  // fast path: plain decimal digits, the common case when parsing input
   i64 i = 0, n = s.n;
   while (i < n && isws(s.p[i])) i++;
   bool neg = false;
   if (i < n && (s.p[i] == '-' || s.p[i] == '+')) neg = s.p[i++] == '-';
-  if (i >= n || !isdigit((unsigned char)s.p[i])) die("ValueError", "invalid literal for int()");
-  i64 v = 0;
-  while (i < n && (isdigit((unsigned char)s.p[i]) || s.p[i] == '_')) { if (s.p[i] != '_') v = v * 10 + (s.p[i] - '0'); i++; }
-  while (i < n && isws(s.p[i])) i++;
-  if (i != n) die("ValueError", "invalid literal for int()");
-  return neg ? -v : v;
+  i64 st = i;
+  uint64_t v = 0;
+  while (i < n && i - st < 18 && (unsigned)(s.p[i] - '0') < 10) v = v * 10 + (uint64_t)(s.p[i++] - '0');
+  i64 j = i;
+  while (j < n && isws(s.p[j])) j++;
+  if (i > st && j == n && (i == n || isws(s.p[i]))) return neg ? -(i64)v : (i64)v;
+  return parse_int(s, 10);
 }
-inline i64 parse_int(Str s, i64 base) {
-  std::string t(s.p, (size_t)s.n);
-  char* end;
-  i64 v = strtoll(t.c_str(), &end, (int)base);
-  return v;
+inline bool float_digits(const char*& p, const char* e) {  // digits with single underscores between them
+  if (p >= e || !isdigit((unsigned char)*p)) return false;
+  while (p < e) {
+    if (isdigit((unsigned char)*p)) p++;
+    else if (*p == '_' && p + 1 < e && isdigit((unsigned char)p[1])) p++;
+    else break;
+  }
+  return true;
 }
 inline double parse_float(Str s) {
-  std::string t(s.p, (size_t)s.n);
-  char* end;
-  double v = strtod(t.c_str(), &end);
-  if (end == t.c_str()) die("ValueError", "could not convert string to float");
-  return v;
+  const char* p = s.p;
+  const char* e = s.p + s.n;
+  while (p < e && isws(*p)) p++;
+  while (e > p && isws(e[-1])) e--;
+  const char* b = p;
+  if (p < e && (*p == '+' || *p == '-')) p++;
+  std::string word;
+  for (const char* q = p; q < e; q++) word += (char)tolower(*q);
+  bool ok;
+  if (word == "inf" || word == "infinity" || word == "nan") ok = true;
+  else {
+    bool a = float_digits(p, e), c = false;
+    if (p < e && *p == '.') { p++; c = float_digits(p, e); }
+    ok = a || c;
+    if (ok && p < e && (*p == 'e' || *p == 'E')) {
+      p++;
+      if (p < e && (*p == '+' || *p == '-')) p++;
+      ok = float_digits(p, e);
+    }
+    ok = ok && p == e;
+  }
+  if (!ok || b == e) bad_literal("could not convert string to float: ", s);
+  std::string t;
+  for (const char* q = b; q < e; q++) if (*q != '_') t += *q;
+  return strtod(t.c_str(), nullptr);
 }
 
 inline List<i64> l_bytes(Str s) { List<i64> r; for (i64 i = 0; i < s.n; i++) r.v->push_back((unsigned char)s.p[i]); return r; }

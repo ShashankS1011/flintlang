@@ -2,6 +2,8 @@
 import subprocess
 import sys
 
+import pytest
+
 
 def run(args, tmp_path, src):
     p = tmp_path / "prog.py"
@@ -73,3 +75,37 @@ def test_native_overflow_reruns_in_python_or_stops_clearly(tmp_path):
     alone = subprocess.run([str(tmp_path / "prog")], input="3\n", capture_output=True, text=True)
     assert alone.returncode == 1 and alone.stdout == "start\n"
     assert alone.stderr.startswith("OverflowError: an int outgrew 64 bits")
+
+
+BEYOND_64_BITS = ["n << 63", "-(-n - 1)", "abs(-n - 1)", "(-n - 1) // -1", "int(1e19 * n)", "math.factorial(20 + n)",
+                  "math.comb(100, 50 * n)", "math.lcm(2 ** 62, 3 * n)", "int('9' * (19 + n))", "pow(2, -n)",
+                  "(-8.0 * n) ** (1 / 3)", "n ** 64", "sum([n, 9223372036854775807])"]
+
+
+@pytest.mark.parametrize("expr", BEYOND_64_BITS)
+def test_results_past_64_bits_rerun_in_python(tmp_path, expr):
+    src = f"import math, sys\nn = int(sys.argv[1])\nprint({expr})\n"
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "prog")], check=True)
+    want = subprocess.run([sys.executable, str(p), "1"], capture_output=True, text=True)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p), "1"], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout) == (0, want.stdout)
+
+
+PYTHON_ERRORS = ["1.0 // (n - 1.0)", "1.0 % (n - 1.0)", "1 % (n - 1)", "int('12a' * n)", "pow(2, 3, n - 1)", "1 << -n",
+                 "math.factorial(-n)", "math.isqrt(-n)", "float('1.5x' * n)", "int(float('nan') * n)",
+                 "list(range(1, 5, n - 1))", "0.0 ** -n", "10.0 ** (400 * n)", "int('9' * n, 37)", "int('010' * n, 0)"]
+
+
+@pytest.mark.parametrize("expr", PYTHON_ERRORS)
+def test_errors_match_python(tmp_path, expr):
+    src = f"import math, sys\nn = int(sys.argv[1])\nprint('before')\nprint({expr})\n"
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "prog")], check=True)
+    want = subprocess.run([sys.executable, str(p), "1"], capture_output=True, text=True)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p), "1"], capture_output=True, text=True)
+    assert got.returncode == want.returncode == 1
+    assert got.stdout == want.stdout
+    assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]

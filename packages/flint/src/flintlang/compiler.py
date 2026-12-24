@@ -828,6 +828,8 @@ class Compiler:
                 return mk("bool")
             if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
                 return mk("int")
+            if isinstance(op, ast.Pow) and (self.const_int(n.right) or 0) < 0:
+                return mk("float")  # int ** negative int is a float
             w = max(NUM[ka], NUM[kb], 1)
             return mk("float" if w == 2 else "int")
         if isinstance(op, ast.Add) and ka == kb == "str":
@@ -1185,11 +1187,12 @@ class Compiler:
             t = A(0)
             return None if kind(t) is None else arg(t, 0)
         if c == "divmod":
-            A(0)
-            A(1)
-            return mk("tuple", mk("int"), mk("int"))
+            t = "float" if "float" in (kind(A(0)), kind(A(1))) else "int"
+            return mk("tuple", mk(t), mk(t))
         if c in ("pow",):
             ts = [A(i) for i in range(nargs)]
+            if nargs == 2 and (self.const_int(args[1]) or 0) < 0:
+                return mk("float")
             return mk("float") if any(kind(t) == "float" for t in ts) else mk("int")
         if c == "round":
             t0 = A(0)
@@ -1720,6 +1723,8 @@ class Compiler:
         elif tk == "int" and type(op) in (ast.Add, ast.Sub, ast.Mult):
             ck = {ast.Add: "ck_add", ast.Sub: "ck_sub", ast.Mult: "ck_mul"}[type(op)]
             body = f"{lhs} = {ck}({lhs}, (i64)({v}));"
+        elif tk == "int" and type(op) in (ast.LShift, ast.RShift):
+            body = f"{lhs} = {'sh_l' if isinstance(op, ast.LShift) else 'sh_r'}({lhs}, (i64)({v}));"
         elif type(op) in simple:
             body = f"{lhs} {simple[type(op)]}= {v};"
         elif isinstance(op, ast.Div):
@@ -1729,7 +1734,7 @@ class Compiler:
             ct = "double" if tk == "float" else "i64"
             body = f"{lhs} = {fn}(({ct}){lhs}, ({ct})({v}));"
         elif isinstance(op, ast.Pow):
-            body = f"{lhs} = std::pow({lhs}, {v});" if tk == "float" else f"{lhs} = ipow({lhs}, {v});"
+            body = f"{lhs} = f_pow({lhs}, (double)({v}));" if tk == "float" else f"{lhs} = ipow({lhs}, {v});"
         else:
             raise FlintError(s, "unsupported augmented assignment")
         out.append(f"{ind}{{ {pre}{body} }}" if pre else f"{ind}{body}")
@@ -1914,7 +1919,7 @@ class Compiler:
         sc = self.const_int(it.args[2]) if len(it.args) > 2 else 1
         if sc is None:
             s = self.fresh("_s")
-            out.append(f"{ind}for (i64 {i} = {lo}, {e} = {hi}, {s} = {st}; {s} > 0 ? {i} < {e} : {i} > {e}; {i} += {s}) {{")
+            out.append(f"{ind}for (i64 {i} = {lo}, {e} = {hi}, {s} = range_step({st}); {s} > 0 ? {i} < {e} : {i} > {e}; {i} += {s}) {{")
         else:
             out.append(f"{ind}for (i64 {i} = {lo}, {e} = {hi}; {i} {'<' if sc > 0 else '>'} {e}; {i} += {sc}) {{")
         body(out, d + 1, i, mk("int"))
@@ -2163,9 +2168,14 @@ class Compiler:
         if isinstance(op, ast.Mod):
             return f"fmod_(({wide})({a}), ({wide})({b}))"
         if isinstance(op, ast.Pow):
-            if wide == "double":
-                return f"std::pow((double)({a}), (double)({b}))"
+            if wide == "double" or kind(self.t(n)) == "float":
+                return f"f_pow((double)({a}), (double)({b}))"
             return f"ipow({a}, {b})"
+        if wide == "i64" and isinstance(op, (ast.LShift, ast.RShift)):
+            k = self.const_int(n.right)
+            if isinstance(op, ast.RShift) and k is not None and 0 <= k < 63:
+                return f"((i64)({a}) >> {k})"
+            return f"{'sh_l' if isinstance(op, ast.LShift) else 'sh_r'}((i64)({a}), (i64)({b}))"
         ops = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
                ast.LShift: "<<", ast.RShift: ">>"}
         if wide == "i64" and type(op) in (ast.Add, ast.Sub, ast.Mult):
@@ -2460,7 +2470,7 @@ class Compiler:
             k = kind(self.t(args[0]))
             if k == "str":
                 return f"parse_int({G(0)}, {G(1)})" if len(args) > 1 else f"parse_int({G(0)})"
-            return f"(i64)({G(0)})"
+            return f"f2i({G(0)})"
         if c == "float":
             if not args:
                 return "0.0"
@@ -2524,10 +2534,11 @@ class Compiler:
             mode = self.g(args[1]) if len(args) > 1 else (self.g(kw["mode"]) if "mode" in kw else cstr("r"))
             return f"f_open({G(0)}, {mode})"
         if c == "divmod":
-            return f"std::tuple<i64, i64>(fdiv((i64){G(0)}, (i64){G(1)}), fmod_((i64){G(0)}, (i64){G(1)}))"
+            t = self.ct(arg(tv, 0))
+            return f"([&]() {{ {t} _a = {G(0)}, _b = {G(1)}; return std::tuple<{t}, {t}>(fdiv(_a, _b), fmod_(_a, _b)); }}())"
         if c == "pow":
             if kind(tv) == "float":
-                return f"std::pow((double)({G(0)}), (double)({G(1)}))"
+                return f"f_pow((double)({G(0)}), (double)({G(1)}))"
             return f"ipow({', '.join(G(i) for i in range(len(args)))})"
         if c == "round":
             return f"round_({', '.join(G(i) for i in range(len(args)))})"
@@ -2552,18 +2563,19 @@ class Compiler:
             f = c[5:]
             a = [G(i) for i in range(len(args))]
             if f in ("floor", "ceil"):
-                return f"(i64)std::{f}((double)({a[0]}))"
+                if kind(self.t(args[0])) in ("int", "bool"):
+                    return f"(i64)({a[0]})"
+                return f"f2i(std::{f}((double)({a[0]})))"
             if f == "isqrt":
                 return f"isqrt({a[0]})"
-            if f == "gcd":
-                return f"std::gcd((i64)({a[0]}), (i64)({a[1]}))"
-            if f == "lcm":
-                return f"std::lcm((i64)({a[0]}), (i64)({a[1]}))"
+            if f in ("gcd", "lcm"):
+                if len(a) != 2:
+                    raise FlintError(n, f"math.{f}() of {len(a)} values is not in Flint v0")
+                return f"m_{f}((i64)({a[0]}), (i64)({a[1]}))"
             if f == "factorial":
-                return f"([&]() {{ i64 r = 1; for (i64 i = 2; i <= {a[0]}; i++) r *= i; return r; }}())"
+                return f"m_factorial({a[0]})"
             if f == "comb":
-                return (f"([&]() {{ i64 n = {a[0]}, k = {a[1]}; if (k < 0 || k > n) return (i64)0; if (k > n - k) k = n - k; "
-                        f"i64 r = 1; for (i64 i = 1; i <= k; i++) r = r * (n - k + i) / i; return r; }}())")
+                return f"m_comb({a[0]}, {a[1]})"
             if f == "fabs":
                 return f"std::fabs((double)({a[0]}))"
             return f"std::{f}({', '.join(f'(double)({x})' for x in a)})"
