@@ -2035,9 +2035,45 @@ template <class T, class F> T l_min(const List<T>& l, F key) {
 }
 template <class C> auto l_max(const C& c) { return l_max(to_list(c)); }
 template <class C> auto l_min(const C& c) { return l_min(to_list(c)); }
-inline i64 acc_add(i64 a, i64 b) { return ck_add(a, b); }
-inline double acc_add(double a, double b) { return a + b; }
-template <class R, class T> R l_sum(const List<T>& l) { R s = 0; for (auto& x : *l.v) s = acc_add(s, (R)x); return s; }
+// sum() exactly as CPython's builtin_sum, whose float algorithm depends on the version (V = minor):
+// plain adds before 3.12, Neumaier's compensated sum from 3.12, and from 3.14 ints in a float sum
+// are compensated too. sum() of no items (and no float start) is the int 0 in Python.
+template <class R, int V> struct Summer;
+template <int V> struct Summer<i64, V> {
+  i64 s;
+  Summer(i64 start, bool) : s(start) {}
+  void add(i64 x) { s = ck_add(s, x); }
+  i64 get() const { return s; }
+};
+template <int V> struct Summer<double, V> {
+  double hi, lo = 0;
+  bool any, float_start;
+  Summer(double start, bool fs) : hi(start), any(false), float_start(fs) {}
+  void addf(double x) {
+    if constexpr (V >= 12) {
+      double t = hi + x;
+      if (std::fabs(hi) >= std::fabs(x)) lo += (hi - t) + x;
+      else lo += (x - t) + hi;
+      hi = t;
+    } else hi += x;
+  }
+  void add(double x) { any = true; addf(x); }
+  void add(i64 x) {  // an int item in a float sum
+    any = true;
+    if constexpr (V >= 14) addf((double)x);
+    else hi += (double)x;
+  }
+  void add(bool x) { add((i64)x); }
+  double get() const {
+    if (!any && !float_start) beyond_native("sum() of no items is the int 0, not a float");
+    return (lo && std::isfinite(lo)) ? hi + lo : hi;
+  }
+};
+template <class R, int V, class T, class S> R l_sum(const List<T>& l, S start, bool float_start) {
+  Summer<R, V> acc((R)start, float_start);
+  for (auto& x : *l.v) acc.add((T)x);
+  return acc.get();
+}
 
 // heapq exactly as CPython's: the same sift steps, so the list's layout (which a program can print or
 // index) and the order equal keys come out in are Python's.

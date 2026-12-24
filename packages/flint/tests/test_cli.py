@@ -79,7 +79,8 @@ def test_native_overflow_reruns_in_python_or_stops_clearly(tmp_path):
 
 BEYOND_64_BITS = ["n << 63", "-(-n - 1)", "abs(-n - 1)", "(-n - 1) // -1", "int(1e19 * n)", "math.factorial(20 + n)",
                   "math.comb(100, 50 * n)", "math.lcm(2 ** 62, 3 * n)", "int('9' * (19 + n))", "pow(2, -n)",
-                  "(-8.0 * n) ** (1 / 3)", "n ** 64", "sum([n, 9223372036854775807])"]
+                  "(-8.0 * n) ** (1 / 3)", "n ** 64", "sum([n, 9223372036854775807])", "sum([0.5][:n - 1])",
+                  "sum(x * 0.5 for x in range(n - 1))"]
 
 
 @pytest.mark.parametrize("expr", BEYOND_64_BITS)

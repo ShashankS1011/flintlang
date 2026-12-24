@@ -92,6 +92,7 @@ def arg(tv, i):
 
 
 NUM = {"bool": 0, "int": 1, "float": 2}
+PY_MINOR = sys.version_info.minor  # Python behaviour that changed between versions follows this one
 SCALAR = {"int", "float", "bool", "str"}
 
 
@@ -2719,9 +2720,12 @@ class Compiler:
         src = args[0]
         if isinstance(src, ast.GeneratorExp) and "key" not in kw:
             if c == "sum":
-                start = self.g(args[1]) if len(args) > 1 else "0"
-                return self.g_fused(src, f"{ct} _acc = {start};", lambda e: f"_acc = acc_add(_acc, ({ct})({e}));",
-                                    "return _acc;")
+                start = self.g(args[1]) if len(args) > 1 else "(i64)0"
+                fs = "true" if len(args) > 1 and kind(self.t(args[1])) == "float" else "false"
+                ek = kind(self.t(src.elt))
+                item = f"({ct})({{}})" if ct == "i64" or ek == "float" else "(i64)({})"
+                return self.g_fused(src, f"Summer<{ct}, {PY_MINOR}> _acc(({ct})({start}), {fs});",
+                                    lambda e: f"_acc.add({item.format(e)});", "return _acc.get();")
             if c == "any":
                 return self.g_fused(src, "", lambda e: f"if (truthy({e})) return true;", "return false;")
             if c == "all":
@@ -2732,8 +2736,9 @@ class Compiler:
                                 f'if (!_has) die("ValueError", "{c}() arg is an empty sequence"); return _acc;')
         lst = self.g_aslist(src)
         if c == "sum":
-            start = f" + ({ct})({self.g(args[1])})" if len(args) > 1 else ""
-            return f"(l_sum<{ct}>({lst}){start})"
+            start = self.g(args[1]) if len(args) > 1 else "(i64)0"
+            fs = "true" if len(args) > 1 and kind(self.t(args[1])) == "float" else "false"
+            return f"l_sum<{ct}, {PY_MINOR}>({lst}, {start}, {fs})"
         if c == "any":
             return f"([&]() {{ auto _l = {lst}; for (auto& x : *_l.v) if (truthy(x)) return true; return false; }}())"
         if c == "all":
