@@ -991,6 +991,48 @@ inline i64 s_count(Str s, Str sub) {
     i = f - s.p + sub.n;
   }
 }
+// find/rfind/index/count with Python's start/end: clamped like slice bounds, negatives from the end.
+inline void s_bounds(i64 n, i64& a, i64& b) {
+  if (a < 0) a = a + n < 0 ? 0 : a + n; else if (a > n) a = n;
+  if (b < 0) b = b + n < 0 ? 0 : b + n; else if (b > n) b = n;
+}
+inline i64 s_find(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
+  if (!sub.n && a > s.n) return -1;  // Python: "abc".find("", 5) == -1
+  s_bounds(s.n, a, b);
+  if (a > b || sub.n > b - a) return a <= b && !sub.n ? a : -1;
+  i64 r = s_find(Str(s.p + a, b - a), sub);
+  return r < 0 ? -1 : r + a;
+}
+inline i64 s_rfind(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
+  if (!sub.n && a > s.n) return -1;
+  s_bounds(s.n, a, b);
+  if (a > b) return -1;
+  i64 r = s_rfind(Str(s.p + a, b - a), sub);
+  return r < 0 ? -1 : r + a;
+}
+inline i64 s_index(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
+  i64 r = s_find(s, sub, a, b); if (r < 0) die("ValueError", "substring not found"); return r;
+}
+inline i64 s_count(Str s, Str sub, i64 a, i64 b = INT64_MAX) {
+  if (!sub.n && a > s.n) return 0;
+  s_bounds(s.n, a, b);
+  return a > b ? 0 : s_count(Str(s.p + a, b - a), sub);
+}
+inline Str s_swapcase(Str s) {
+  return s_map(s, [](int c) { return isupper(c) ? tolower(c) : islower(c) ? toupper(c) : c; });
+}
+inline Str s_title(Str s) {
+  Str r = s_lower(s);
+  bool prev = false;
+  for (i64 i = 0; i < r.n; i++) {
+    int c = (unsigned char)r.p[i];
+    if (isalpha(c) && !prev) ((char*)r.p)[i] = (char)toupper(c);
+    prev = isalpha(c) != 0;
+  }
+  return r;
+}
+inline bool s_isnumeric(Str s) { return s_isdigit(s); }
+inline bool s_isdecimal(Str s) { return s_isdigit(s); }
 inline Str s_replace(Str s, Str a, Str b) {
   if (!a.n) return s;
   std::string o;
