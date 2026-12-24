@@ -34,7 +34,7 @@ native code. Do not micro-optimise: no `bytearray` tricks, no slice-assignment s
   issuperset isdisjoint` and their `_update` forms, operators `| & - ^` (and `|=` ...) and `< <= > >=`; deque `append
   appendleft popleft pop`.
 - Modules: `sys` (`sys.argv`, `sys.stdin.read()`, `sys.stdin.readline()`, `for line in sys.stdin`,
-  `sys.stdout.write`, `sys.exit`), `math`, `heapq`, `bisect`, `collections`, `string`.
+  `sys.stdout.write`, `sys.exit`), `math`, `heapq`, `bisect`, `collections`, `string`. heapq keeps the same list layout as CPython's.
 
 ## Not available
 Classes, exceptions (`try`), generators (`yield`), nested functions, passing functions as

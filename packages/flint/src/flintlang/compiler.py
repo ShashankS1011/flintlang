@@ -145,7 +145,7 @@ BUILTINS = {"print", "len", "range", "enumerate", "zip", "sorted", "reversed", "
             "bytes"}
 IMPORTABLE = {
     "collections": {"deque", "defaultdict", "Counter"},
-    "heapq": {"heappush", "heappop", "heapify", "heappushpop"},
+    "heapq": {"heappush", "heappop", "heapify", "heappushpop", "heapreplace"},
     "math": {"sqrt", "floor", "ceil", "log", "log2", "log10", "exp", "sin", "cos", "tan", "atan2", "hypot",
              "gcd", "isqrt", "inf", "pi", "e", "fabs", "pow", "lcm", "comb", "factorial", "atan", "asin", "acos"},
     "sys": {"stdin", "stdout", "stderr", "exit", "setrecursionlimit", "maxsize", "argv"},
@@ -1245,7 +1245,7 @@ class Compiler:
         if c == "sys.setrecursionlimit":
             A(0)
             return mk("none")
-        if c in ("heapq.heappush", "heapq.heappushpop"):
+        if c in ("heapq.heappush", "heapq.heappushpop", "heapq.heapreplace"):
             h, x = A(0), A(1)
             unify(h, mk("list", x), n)
             return mk("none") if c == "heapq.heappush" else x
@@ -2682,8 +2682,9 @@ class Compiler:
             return f"h_pop({G(0)})"
         if c == "heapq.heapify":
             return f"h_heapify({G(0)})"
-        if c == "heapq.heappushpop":
-            return f"h_pushpop({G(0)}, {G(1)})"
+        if c in ("heapq.heappushpop", "heapq.heapreplace"):
+            el = self.ct(arg(self.t(args[0]), 0))
+            return f"h_{'pushpop' if c.endswith('pushpop') else 'replace'}({G(0)}, ({el})({G(1)}))"
         if c in ("bisect.bisect_left", "bisect.bisect_right"):
             fn = "lower_bound" if c.endswith("left") else "upper_bound"
             return f"([&]() {{ auto _l = {G(0)}; return (i64)(std::{fn}(_l.v->begin(), _l.v->end(), {G(1)}) - _l.v->begin()); }}())"

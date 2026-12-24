@@ -2039,16 +2039,53 @@ inline i64 acc_add(i64 a, i64 b) { return ck_add(a, b); }
 inline double acc_add(double a, double b) { return a + b; }
 template <class R, class T> R l_sum(const List<T>& l) { R s = 0; for (auto& x : *l.v) s = acc_add(s, (R)x); return s; }
 
-template <class T> void h_push(const List<T>& h, const T& x) { h.v->push_back(x); std::push_heap(h.v->begin(), h.v->end(), std::greater<>()); }
+// heapq exactly as CPython's: the same sift steps, so the list's layout (which a program can print or
+// index) and the order equal keys come out in are Python's.
+template <class T> void h_siftdown(Vec<Store<T>>& h, size_t start, size_t pos) {
+  T item = h[pos];
+  while (pos > start) {
+    size_t parent = (pos - 1) >> 1;
+    if ((T)item < (T)h[parent]) { h[pos] = h[parent]; pos = parent; continue; }
+    break;
+  }
+  h[pos] = item;
+}
+template <class T> void h_siftup(Vec<Store<T>>& h, size_t pos) {
+  size_t end = h.size(), start = pos, child = 2 * pos + 1;
+  T item = h[pos];
+  while (child < end) {
+    size_t right = child + 1;
+    if (right < end && !((T)h[child] < (T)h[right])) child = right;
+    h[pos] = h[child];
+    pos = child;
+    child = 2 * pos + 1;
+  }
+  h[pos] = item;
+  h_siftdown<T>(h, start, pos);
+}
+template <class T> void h_push(const List<T>& h, const T& x) { h.v->push_back(x); h_siftdown<T>(*h.v, 0, h.v->size() - 1); }
 template <class T> T h_pop(const List<T>& h) {
   if (h.v->empty()) die("IndexError", "index out of range");
-  std::pop_heap(h.v->begin(), h.v->end(), std::greater<>());
-  T x = h.v->back();
+  T last = h.v->back();
   h.v->pop_back();
+  if (h.v->empty()) return last;
+  T r = (*h.v)[0];
+  (*h.v)[0] = last;
+  h_siftup<T>(*h.v, 0);
+  return r;
+}
+template <class T> void h_heapify(const List<T>& h) { for (size_t i = h.v->size() / 2; i-- > 0;) h_siftup<T>(*h.v, i); }
+template <class T> T h_pushpop(const List<T>& h, T x) {
+  if (!h.v->empty() && (T)(*h.v)[0] < x) { T top = (*h.v)[0]; (*h.v)[0] = x; x = top; h_siftup<T>(*h.v, 0); }
   return x;
 }
-template <class T> void h_heapify(const List<T>& h) { std::make_heap(h.v->begin(), h.v->end(), std::greater<>()); }
-template <class T> T h_pushpop(const List<T>& h, const T& x) { h_push(h, x); return h_pop(h); }
+template <class T> T h_replace(const List<T>& h, const T& x) {
+  if (h.v->empty()) die("IndexError", "index out of range");
+  T r = (*h.v)[0];
+  (*h.v)[0] = x;
+  h_siftup<T>(*h.v, 0);
+  return r;
+}
 
 template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; for (auto& x : *l.v) d[x] += 1; return d; }
 inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
