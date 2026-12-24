@@ -1,4 +1,5 @@
 # Same output under CPython and Flint: dense int keys, a jump to sparse keys, deletes, order.
+# flint: native
 d = {}
 for i in range(1000):
     d[i] = i * i

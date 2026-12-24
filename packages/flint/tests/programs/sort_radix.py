@@ -1,4 +1,5 @@
 # Same output under CPython and Flint: radix sort must match Python's sort exactly.
+# flint: native
 seed = 7
 xs = []
 for i in range(50000):

@@ -1,4 +1,5 @@
 # Same output under CPython and Flint: round() works on the exact binary value, ties to even.
+# flint: native
 xs = [2.675, 0.0005, 0.125, 0.375, 2.5, 3.5, -2.5, -0.5, 0.5, 1.005, 1234.5678, -1234.5678, 1e-7, 123456789.987654321,
       1e15, 5e-324, 0.0, -0.0, 0.1, 15.5, 25.0, 35.0, 1250.0, 1350.0, 149.99999999]
 for x in xs:
