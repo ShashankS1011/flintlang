@@ -1067,6 +1067,9 @@ class Compiler:
                 el = self.i_iter(n)
                 return None if el is None else mk("list", el)
             el = self.i_iter(args[0])
+            if el is not None and kind(el) == "py":
+                raise FlintError(n, f"{c}() of a Python value is not in Flint v0",
+                                 "convert at the boundary with int(...), float(...) or str(...)")
             self.i_key(kw, el)
             if c == "sum" and nargs > 1:
                 self.ex(args[1])
@@ -1778,16 +1781,6 @@ class Compiler:
             for k in it.keywords:
                 if k.arg == "start":
                     start = self.g(k.value)
-            el = self.t(it)  # list of tuples; we only need element types
-            c = self.fresh("_c")
-            out.append(f"{ind}i64 {c} = {start};")
-
-            def inner(o, dd, code, tv):
-                tt = mk("tuple", mk("int"), tv)
-                o.append(f"{'  ' * dd}auto {self.fresh('_x')} = 0; (void)0;")
-                tup = f"std::tuple<i64, {self.ct(tv)}>({c}, {code})"
-                body(o, dd, tup, tt)
-                o.append(f"{'  ' * dd}{c}++;")
             # continue inside the body would skip the counter; increment before the body instead
             self.g_loop_enum(it.args[0], body, start, out, d)
             return
@@ -2952,7 +2945,11 @@ def main(argv):
                         raise FlintError(type("N", (), {"lineno": 0, "col_offset": 0})(), "uses Python libraries")
                     exe = build(path, None)
                     save_memo(memo, f"native\t{exe}")
-                except FlintError as e:
+                except Exception as e:  # noqa: BLE001 - a compiler bug must not stop the program running
+                    if not isinstance(e, FlintError):
+                        sys.stderr.write(f"flint: internal error compiling {path}; it runs in Python (please report "
+                                         f"it: https://github.com/okarin1511/flintlang/issues)\n  {type(e).__name__}: {e}\n")
+                        e = FlintError(type("N", (), {"lineno": 0, "col_offset": 0})(), f"internal error: {e}")
                     # Not compilable as a whole: run it in CPython with loop-heavy functions compiled natively.
                     why = f"{path}:{e.line}: {e.msg}"
                     if os.environ.get("FLINT_REPORT") == "1":
