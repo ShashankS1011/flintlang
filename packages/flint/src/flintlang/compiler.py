@@ -150,6 +150,54 @@ UNSUPPORTED = {
 }
 
 
+# Keyword arguments and argument counts the compiler implements. Anything else is an error (so the
+# function runs in CPython) rather than an argument that is silently ignored.
+BUILTIN_KW = {"print": {"sep", "end", "file", "flush"}, "sorted": {"key", "reverse"}, "min": {"key"},
+              "max": {"key"}, "enumerate": {"start"}, "open": {"mode", "encoding", "newline", "errors"}}
+METHOD_KW = {("list", "sort"): {"key", "reverse"}}
+# Parameters that may be given by keyword: they are moved into their positional slot.
+POSITIONAL = {"sum": ["iterable", "start"], "round": ["number", "ndigits"], "int": ["x", "base"],
+              "pow": ["base", "exp", "mod"], ("str", "split"): ["sep", "maxsplit"],
+              ("str", "rsplit"): ["sep", "maxsplit"], ("str", "splitlines"): ["keepends"],
+              ("str", "expandtabs"): ["tabsize"], ("str", "replace"): ["old", "new", "count"]}
+NONE_DEFAULT = {"sep"}  # a keyword-only call such as s.split(maxsplit=1) fills these with None
+MAX_ARGS = {"next": 1, "map": 2, "iter": 1, "str": 1, "repr": 1, "collections.deque": 1, "list": 1, "set": 1,
+            "tuple": 1, "sorted": 1, "reversed": 1, "any": 1, "all": 1, "len": 1, "abs": 1, "ord": 1, "chr": 1,
+            "bool": 1, "float": 1, "enumerate": 2, "sum": 2, "int": 2, "round": 2, "pow": 3, "divmod": 2,
+            "input": 1, "dict.fromkeys": 2, "open": 2, "bytearray": 1, "bytes": 1, "range": 3,
+            "collections.Counter": 1, "collections.defaultdict": 1}
+
+
+def check_args(n, name, key):
+    """Moves keyword arguments into their positional slots and rejects any the compiler would ignore."""
+    pos = POSITIONAL.get(key)
+    if pos and n.keywords:
+        args = list(n.args)
+        rest = []
+        for k in n.keywords:
+            if k.arg in pos and pos.index(k.arg) >= len(n.args):
+                i = pos.index(k.arg)
+                while len(args) <= i:
+                    args.append(None)
+                args[i] = k.value
+            else:
+                rest.append(k)
+        for i, a in enumerate(args):
+            if a is None:
+                if pos[i] not in NONE_DEFAULT:
+                    raise FlintError(n, f"{name}() with {pos[i]} left out is not in Flint v0")
+                args[i] = ast.copy_location(ast.Constant(None), n)
+        n.args, n.keywords = args, rest
+    allowed = (BUILTIN_KW if isinstance(key, str) else METHOD_KW).get(key, set())
+    for k in n.keywords:
+        if k.arg not in allowed:
+            raise FlintError(n, f"{name}() with keyword {k.arg}= is not in Flint v0")
+    if isinstance(key, str) and len(n.args) > MAX_ARGS.get(key, 99):
+        raise FlintError(n, f"{name}() with {len(n.args)} arguments is not in Flint v0")
+    if key in ("min", "max") and len(n.args) > 1 and n.keywords:
+        raise FlintError(n, f"{name}() of several values with key= is not in Flint v0", f"{name}([a, b], key=...)")
+
+
 class Fn:
     def __init__(self, node):
         self.node = node
@@ -849,6 +897,8 @@ class Compiler:
             return self.i_user(n, self.fns[f.id], kw)
         c = self.canonical(f)
         if c is not None and c not in MODULES:
+            check_args(n, c, c)
+            kw = {k.arg: k.value for k in n.keywords}
             self.ck[id(n)] = ("b", c)
             return self.i_builtin(n, c, n.args, kw)
         if isinstance(f, ast.Name) and (f.id in self.pymods or f.id in self.pyfrom or
@@ -865,6 +915,9 @@ class Compiler:
                     if not isinstance(a, ast.Lambda):
                         self.ex(a)
                 return self.need(n, f"the object .{f.attr}() is called on")
+            if k not in ("file", "stdin", "stdout", "stderr"):
+                check_args(n, f"{show(recv)}.{f.attr}", (k, f.attr))
+                kw = {k.arg: k.value for k in n.keywords}
             self.ck[id(n)] = ("m", k, f.attr)
             return self.i_method(n, recv, k, f.attr, n.args, kw)
         raise FlintError(n, "unsupported call", "call a top-level def or a listed builtin")
@@ -921,9 +974,12 @@ class Compiler:
         if c == "print":
             for a in args:
                 self.ex(a)
-            for k in ("sep", "end"):
+            for k in ("sep", "end", "flush"):
                 if k in kw:
                     self.ex(kw[k])
+            if "file" in kw and self.canonical(kw["file"]) not in ("sys.stdout", "sys.stderr") \
+                    and kind(self.ex(kw["file"])) not in ("file", None):
+                raise FlintError(n, "print(file=...) takes sys.stdout, sys.stderr or an open file")
             return mk("none")
         if c in ("len",):
             if nargs == 1 and isinstance(args[0], ast.Call) and self.canonical(args[0].func) == "range":
@@ -2111,6 +2167,8 @@ class Compiler:
             end = self.g(kw["end"]) if "end" in kw else cstr("\n")
             err = "true" if "file" in kw and self.canonical(kw["file"]) == "sys.stderr" else "false"
             vals = "".join(f", {self.g(a)}" for a in args)
+            if "file" in kw and self.canonical(kw["file"]) not in ("sys.stdout", "sys.stderr"):
+                return f"pr_file({self.g(kw['file'])}, {sep}, {end}{vals})"
             return f"pr({sep}, {end}, {err}{vals})"
         if c == "len":
             if isinstance(args[0], ast.Call) and self.canonical(args[0].func) == "range":

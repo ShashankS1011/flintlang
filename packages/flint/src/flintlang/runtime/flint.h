@@ -926,6 +926,14 @@ struct File {
   void flush() const { if (f->w) { fwrite(f->buf.data(), 1, f->buf.size(), f->w); f->buf.clear(); fflush(f->w); } }
   void close() const { if (f->w) { flush(); fclose(f->w); f->w = nullptr; } }
 };
+template <class... A> void pr_file(const File& f, Str sep, Str end, const A&... a) {
+  std::string o;
+  bool first = true;
+  auto one = [&](const auto& x) { if (!first) put(o, sep); first = false; put(o, x); };
+  (one(a), ...);
+  put(o, end);
+  f.write(Str(o.data(), (i64)o.size()));
+}
 inline File f_open(Str path, Str mode) {
   std::string p(path.p, (size_t)path.n), m(mode.p, (size_t)mode.n);
   File r;
