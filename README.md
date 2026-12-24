@@ -59,7 +59,8 @@ flowchart LR
 - **Whole programs** that fit the typed subset compile to one binary (C++ via clang, about 0.3s, cached).
 - **Hybrid mode** handles every other program: CPython runs it, and each function with a loop is
   compiled to a CPython extension the first time it's called, specialised to the argument types it
-  actually receives.
+  actually receives. When a function cannot compile whole, its outermost loops are outlined and
+  each loop that can compile on its own runs natively while the rest stays in CPython.
 - **Libraries** mark their hot functions with `@flintlang.jit`. That's how nx-flint works: its
   [kernels](packages/nx-flint/src/nx_flint/kernels.py) are plain Python that follows NetworkX's
   algorithms step for step.
@@ -130,8 +131,10 @@ the graph, and every row checks that the result equals NetworkX's. Timings vary 
 - **macOS only so far.** CI runs on macOS; Linux is untested ([#3](https://github.com/okarin1511/flintlang/issues/3)).
 - **The compiled subset is small:** no classes, exceptions, generators or nested functions natively.
   Code that uses them runs in CPython: correct, but not faster.
-- **Hybrid works per function.** One unsupported line in a big `main()` keeps that whole function in
-  CPython ([#6](https://github.com/okarin1511/flintlang/issues/6)).
+- **Hybrid works per function, then per loop.** One unsupported line in a big `main()` keeps that
+  function in CPython, but its outermost loops can still compile natively on their own. A loop that
+  mutates a Python container, rebinds a global, or crosses its boundary with `return` stays in
+  CPython.
 - **Whole-program builds still differ from Python in two places:** ints are 64-bit and strings are
   bytes. Hybrid mode and `@jit` already check for both and fall back. Closing the gap in whole-program
   builds is the current work.
