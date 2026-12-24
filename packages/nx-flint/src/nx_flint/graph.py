@@ -1,4 +1,37 @@
 """The backend graph: a NetworkX graph's structure as CSR arrays of node indexes."""
+import math
+
+
+def edge_weights(adj, nodes, attr, same_type=False):
+    """Each edge's `attr` (default 1) in CSR order, as networkx's _weight_function reads it.
+
+    Returns (weights, skip, why): skip marks edges whose weight is None; `why` says why the weights
+    can't be used natively with networkx's exact results (None if they can): a weight that is not an
+    int, float or bool, a NaN, ints whose sums could pass 2**53 (where floats stop being exact), or with
+    same_type, a mix of ints and floats.
+    """
+    wts, skip, total, kinds = [], [], 0, set()
+    for v in nodes:
+        for d in adj[v].values():
+            x = d.get(attr, 1)
+            if x is None:
+                wts.append(0.0)
+                skip.append(True)
+                continue
+            if type(x) not in (int, float, bool):
+                return None, None, f"edge weight {x!r} is not an int or a float"
+            if type(x) is float and math.isnan(x):
+                return None, None, "a NaN edge weight"
+            kinds.add(float if type(x) is float else int)
+            if type(x) is not float:
+                total += abs(x)
+            wts.append(float(x))
+            skip.append(False)
+    if total >= 2 ** 53:
+        return None, None, "int edge weights too large for exact float sums"
+    if same_type and len(kinds) > 1:
+        return None, None, "a mix of int and float edge weights"
+    return wts, skip, None
 
 
 def _csr(adj, nodes, index):
@@ -40,6 +73,11 @@ class FlintGraph:
 
     def __iter__(self):
         return iter(self.nodes)
+
+    def weights(self, attr, reverse=False):
+        """edge_weights for this graph's out-edges (or in-edges with reverse=True)."""
+        G = self.graph
+        return edge_weights(G._pred if reverse and G.is_directed() else G._adj, self.nodes, attr)
 
     def both(self):
         """Every node's in- and out-neighbours (one list for an undirected graph), as networkx.all_neighbors."""

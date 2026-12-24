@@ -7,7 +7,11 @@ import networkx as nx
 from networkx.algorithms.centrality.betweenness import _rescale
 
 from nx_flint import kernels
-from nx_flint.graph import FlintGraph
+from nx_flint.graph import FlintGraph, edge_weights
+
+
+def _arg(args, kwargs, i, name):
+    return args[i] if len(args) > i else kwargs.get(name)
 
 
 def _unsupported(name, args, kwargs):
@@ -15,15 +19,24 @@ def _unsupported(name, args, kwargs):
     G = args[0] if args else kwargs.get("G")
     if getattr(G, "is_multigraph", lambda: False)():
         return "multigraphs are not supported"
-    for key in ("weight", "distance"):
-        if kwargs.get(key) is not None:
-            return f"{key}= is not supported"
-    if name == "betweenness_centrality" and len(args) > 3 and args[3] is not None:
+    if isinstance(G, FlintGraph):
+        G = G.graph
+    if name == "betweenness_centrality" and _arg(args, kwargs, 3, "weight") is not None:
+        w = _arg(args, kwargs, 3, "weight")
+        if not isinstance(w, str):
+            return "a weight function is not supported"
+        _, skip, why = edge_weights(G._adj, list(G), w)
+        return why or ("a weight of None is not supported" if any(skip) else None)
+    if name in ("clustering", "average_clustering") and _arg(args, kwargs, 2, "weight") is not None:
         return "weight= is not supported"
-    if name in ("clustering", "average_clustering") and len(args) > 2 and args[2] is not None:
-        return "weight= is not supported"
-    if name == "closeness_centrality" and (len(args) > 2 and args[2] is not None or kwargs.get("sp") is not None):
-        return "distance= and sp= are not supported"
+    if name == "closeness_centrality":
+        if kwargs.get("sp") is not None:
+            return "sp= is not supported"
+        d = _arg(args, kwargs, 2, "distance")
+        if d is not None:
+            if not isinstance(d, str):
+                return "a distance function is not supported"
+            return edge_weights(G._pred if G.is_directed() else G._adj, list(G), d, same_type=True)[2]
     if name in ("clustering", "average_clustering", "transitivity") and G.is_directed():
         return "directed graphs are not supported"
     return None
@@ -55,7 +68,10 @@ class BackendInterface:
             k = None
         sampled = None if k is None else seed.sample(list(G.nodes), k)
         sources = list(range(len(G))) if k is None else [G.index[v] for v in sampled]
-        raw = kernels.betweenness(G.offs, G.tgts, G.roffs, G.rtgts, sources, endpoints)
+        if weight is None:
+            raw = kernels.betweenness(G.offs, G.tgts, G.roffs, G.rtgts, sources, endpoints)
+        else:
+            raw = kernels.betweenness_weighted(G.offs, G.tgts, G.weights(weight)[0], sources, endpoints)
         return _rescale(dict(zip(G.nodes, raw)), len(G), normalized=normalized, directed=G.is_directed(),
                         endpoints=endpoints, sampled_nodes=sampled)
 
@@ -65,7 +81,13 @@ class BackendInterface:
             raise nx.NodeNotFound(f"Source {u} is not in G")
         # networkx measures distance *to* each node: on a directed graph, BFS runs on the reverse.
         sources = list(range(len(G))) if u is None else [G.index[u]]
-        out = kernels.closeness(G.roffs, G.rtgts, sources, wf_improved)
+        if distance is None:
+            out = kernels.closeness(G.roffs, G.rtgts, sources, wf_improved)
+        else:
+            wts, skip, _ = G.weights(distance, reverse=True)
+            out = kernels.closeness_weighted(G.roffs, G.rtgts, wts, skip, sources, wf_improved)
+            if out.pop():
+                raise ValueError("Contradictory paths found:", "negative weights?")
         if u is not None:
             return out[0]
         return dict(zip(G.nodes, out))

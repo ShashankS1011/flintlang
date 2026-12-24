@@ -4,6 +4,8 @@ A graph arrives as `offs` (n + 1 offsets) and `tgts` (neighbour indexes): node v
 tgts[offs[v]:offs[v + 1]]. Each kernel follows NetworkX's own algorithm step for step, so the
 floating-point operations happen in the same order and results match NetworkX exactly.
 """
+import heapq
+
 from flintlang import jit
 
 
@@ -159,3 +161,134 @@ def core_number(offs: list[int], tgts: list[int]) -> list[int]:
                 start[du] += 1
                 deg[u] -= 1
     return deg
+
+
+@jit
+def betweenness_weighted(offs: list[int], tgts: list[int], wts: list[float], sources: list[int],
+                         endpoints: bool) -> list[float]:
+    # Brandes with Dijkstra, as networkx's _single_source_dijkstra_path_basic + _accumulate_basic/_endpoints,
+    # including its quirks (sigma[s] doubles on the first pop; an edge into an already-settled node at an
+    # equal distance still counts as a path). Heap entries carry a counter, so the pop order is networkx's.
+    n = len(offs) - 1
+    bc = [0.0] * n
+    sigma = [0.0] * n
+    delta = [0.0] * n
+    seen = [0.0] * n
+    has_seen = [False] * n
+    done = [False] * n
+    preds: list[list[int]] = [[] for _ in range(n)]
+    order = [0] * n
+    for s in sources:
+        sigma[s] = 1.0
+        seen[s] = 0.0
+        has_seen[s] = True
+        q: list[tuple[float, int, int, int]] = []
+        c = 0
+        heapq.heappush(q, (0.0, c, s, s))
+        c += 1
+        ns = 0
+        while q:
+            dist, _, pred, v = heapq.heappop(q)
+            if done[v]:
+                continue
+            sigma[v] += sigma[pred]
+            order[ns] = v
+            ns += 1
+            done[v] = True
+            for i in range(offs[v], offs[v + 1]):
+                w = tgts[i]
+                vw = dist + wts[i]
+                if not done[w] and (not has_seen[w] or vw < seen[w]):
+                    seen[w] = vw
+                    has_seen[w] = True
+                    heapq.heappush(q, (vw, c, v, w))
+                    c += 1
+                    sigma[w] = 0.0
+                    preds[w].clear()
+                    preds[w].append(v)
+                elif vw == seen[w]:
+                    sigma[w] += sigma[v]
+                    preds[w].append(v)
+        if endpoints:
+            bc[s] += ns - 1
+        j = ns - 1
+        while j >= 0:
+            w = order[j]
+            j -= 1
+            coeff = (1 + delta[w]) / sigma[w]
+            for v in preds[w]:
+                delta[v] += sigma[v] * coeff
+            if w != s:
+                if endpoints:
+                    bc[w] += delta[w] + 1
+                else:
+                    bc[w] += delta[w]
+        for i in range(ns):
+            w = order[i]
+            sigma[w] = 0.0
+            delta[w] = 0.0
+            done[w] = False
+            has_seen[w] = False
+            preds[w].clear()
+    return bc
+
+
+@jit
+def closeness_weighted(offs: list[int], tgts: list[int], wts: list[float], skip: list[bool], sources: list[int],
+                       wf_improved: bool) -> list[float]:
+    # networkx.closeness_centrality(distance=...): _dijkstra_multisource from each source, summing the
+    # distances in the order nodes are settled. An edge whose weight is None is skipped. The result has one
+    # extra entry, 1.0 if a negative weight made networkx raise "Contradictory paths found". The weights
+    # are all ints or all floats (mixed, networkx's sum would switch from int to float arithmetic midway).
+    n = len(offs) - 1
+    out = [0.0] * (len(sources) + 1)
+    dist = [0.0] * n
+    seen = [0.0] * n
+    has_seen = [False] * n
+    done = [False] * n
+    order = [0] * n
+    for k in range(len(sources)):
+        s = sources[k]
+        seen[s] = 0.0
+        has_seen[s] = True
+        q: list[tuple[float, int, int]] = []
+        c = 0
+        heapq.heappush(q, (0.0, c, s))
+        c += 1
+        ns = 0
+        settled = []
+        while q:
+            dv, _, v = heapq.heappop(q)
+            if done[v]:
+                continue
+            dist[v] = dv
+            done[v] = True
+            order[ns] = v
+            ns += 1
+            settled.append(dv)
+            for i in range(offs[v], offs[v + 1]):
+                if skip[i]:
+                    continue
+                u = tgts[i]
+                vu = dv + wts[i]
+                if done[u]:
+                    if vu < dist[u]:
+                        out[len(sources)] = 1.0
+                        return out
+                elif not has_seen[u] or vu < seen[u]:
+                    seen[u] = vu
+                    has_seen[u] = True
+                    heapq.heappush(q, (vu, c, u))
+                    c += 1
+        totsp = sum(settled)  # networkx: sum(dist.values()), in settling order, with CPython's float sum
+        cl = 0.0
+        if totsp > 0.0 and n > 1:
+            cl = (ns - 1.0) / totsp
+            if wf_improved:
+                cl *= (ns - 1.0) / (n - 1)
+        out[k] = cl
+        for i in range(ns):
+            w = order[i]
+            done[w] = False
+            has_seen[w] = False
+    return out

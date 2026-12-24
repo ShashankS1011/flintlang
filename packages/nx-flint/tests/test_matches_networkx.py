@@ -18,6 +18,26 @@ DIRECTED = {
     "random digraph": nx.gnp_random_graph(300, 0.03, seed=2, directed=True),
     "directed cycle": nx.cycle_graph(40, create_using=nx.DiGraph),
 }
+def weighted(G, seed, choices):
+    import random
+    rnd = random.Random(seed)
+    G = G.copy()
+    for u, v in G.edges:
+        G[u][v]["w"] = rnd.choice(choices)
+    return G
+
+
+WEIGHTED = {
+    "int weights": weighted(nx.barabasi_albert_graph(300, 3, seed=5), 1, [1, 2, 3, 5]),
+    "float weights": weighted(nx.gnp_random_graph(250, 0.03, seed=6), 2, [0.1, 0.2, 0.3, 0.7, 1.5]),
+    "mixed, zero and missing": weighted(nx.karate_club_graph(), 3, [0, 1, 2.5, 0.5, True]),
+    "weighted digraph": weighted(nx.gnp_random_graph(200, 0.04, seed=7, directed=True), 4, [1.0, 0.25, 3.0]),
+    "mixed digraph": weighted(nx.gnp_random_graph(200, 0.04, seed=8, directed=True), 4, [1, 0.25, 3]),
+    "ties everywhere": weighted(nx.grid_2d_graph(12, 12), 5, [1.0]),
+}
+for u, v in list(WEIGHTED["mixed, zero and missing"].edges)[::7]:
+    del WEIGHTED["mixed, zero and missing"][u][v]["w"]  # networkx's default weight, 1
+
 TINY = {
     "empty": nx.Graph(),
     "empty digraph": nx.DiGraph(),
@@ -88,12 +108,44 @@ def test_arguments_outside_the_graph():
     same("average_clustering", G, nodes=[])
 
 
+@pytest.mark.parametrize("G", WEIGHTED.values(), ids=WEIGHTED)
+def test_weighted_shortest_paths(G):
+    same("betweenness_centrality", G, weight="w")
+    same("betweenness_centrality", G, weight="w", normalized=False, endpoints=True)
+    same("betweenness_centrality", G, k=min(20, len(G)), seed=3, weight="w")
+    assert nx_flint.interface.BackendInterface.can_run("betweenness_centrality", (G,), {"weight": "w"}) is True
+    # closeness with a mix of int and float distances is declined: networkx's sum() switches from int to
+    # float arithmetic partway through the dict, which the kernel's float sum would not reproduce.
+    mixed = {type(d.get("w", 1)) is float for _, _, d in G.edges(data=True)} == {True, False}
+    if mixed:
+        assert isinstance(nx_flint.interface.BackendInterface.can_run("closeness_centrality", (G,), {"distance": "w"}), str)
+        return
+    same("closeness_centrality", G, distance="w")
+    same("closeness_centrality", G, distance="w", wf_improved=False)
+    same("closeness_centrality", G, u=next(iter(G)), distance="w")
+
+
+def test_weights_networkx_rejects_or_we_decline():
+    G = nx.path_graph(5)
+    G[1][2]["w"] = -1
+    same("closeness_centrality", G, distance="w")           # ValueError: Contradictory paths found
+    same("betweenness_centrality", G, weight="w")
+    G[1][2]["w"] = None                                      # closeness skips the edge; betweenness can't add None
+    same("closeness_centrality", G, distance="w")
+    assert isinstance(nx_flint.interface.BackendInterface.can_run("betweenness_centrality", (G,), {"weight": "w"}), str)
+    G[1][2]["w"] = float("nan")
+    assert isinstance(nx_flint.interface.BackendInterface.can_run("closeness_centrality", (G,), {"distance": "w"}), str)
+    G[1][2]["w"] = 2 ** 60
+    assert isinstance(nx_flint.interface.BackendInterface.can_run("closeness_centrality", (G,), {"distance": "w"}), str)
+
+
 def test_kernels_ran_natively():
     native = {name for (mod, name, sig), how in flintlang.jit_report().items() if how == "native"}
-    assert native >= {"betweenness", "closeness", "triangles", "core_number"}
+    assert native >= {"betweenness", "closeness", "triangles", "core_number", "betweenness_weighted",
+                      "closeness_weighted"}
 
 
 def test_declines_what_it_cannot_do():
     G = nx.karate_club_graph()
-    assert isinstance(nx_flint.interface.BackendInterface.can_run("betweenness_centrality", (G,), {"weight": "w"}), str)
     assert isinstance(nx_flint.interface.BackendInterface.can_run("clustering", (G,), {"weight": "weight"}), str)
+    assert isinstance(nx_flint.interface.BackendInterface.can_run("betweenness_centrality", (G,), {"weight": len}), str)

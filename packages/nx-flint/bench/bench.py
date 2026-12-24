@@ -17,7 +17,9 @@ GRAPHS = {
 }
 CASES = [
     ("betweenness_centrality (k=300)", lambda G, **b: nx.betweenness_centrality(G, k=300, seed=42, **b)),
+    ("  weighted", lambda G, **b: nx.betweenness_centrality(G, k=300, seed=42, weight="w", **b)),
     ("closeness_centrality", lambda G, **b: nx.closeness_centrality(G, **b)),
+    ("  weighted (distance=)", lambda G, **b: nx.closeness_centrality(G, distance="w", **b)),
     ("triangles", lambda G, **b: nx.triangles(G, **b)),
     ("clustering", lambda G, **b: nx.clustering(G, **b)),
     ("transitivity", lambda G, **b: nx.transitivity(G, **b)),
@@ -33,6 +35,8 @@ def load(name):
     with gzip.open(path, "rt") as f:
         G = nx.parse_edgelist((ln for ln in f if not ln.startswith("#")), nodetype=int)
     G.remove_edges_from(nx.selfloop_edges(G))
+    for u, v, d in G.edges(data=True):  # SNAP graphs are unweighted: deterministic float weights in [0.25, 2.5]
+        d["w"] = ((u * 31 + v * 17) % 10 + 1) / 4.0
     return G
 
 
@@ -50,7 +54,11 @@ def main():
         sys.stdout.write(f"\n{name}: {G.number_of_nodes():,} nodes, {G.number_of_edges():,} edges\n")
         sys.stdout.write(f"{'algorithm':32} {'networkx':>10} {'nx-flint':>10} {'speedup':>8}  identical\n")
         for label, run in CASES:
-            run(nx.barabasi_albert_graph(400, 3, seed=1), backend="flint")  # compile once (cached on disk afterwards)
+            if name == "astro" and "weighted (distance=)" in label:
+                continue  # all-pairs Dijkstra on 19k nodes takes networkx most of an hour
+            warm = nx.barabasi_albert_graph(400, 3, seed=1)
+            nx.set_edge_attributes(warm, 0.5, "w")
+            run(warm, backend="flint")  # compile once (cached on disk afterwards)
             ref, t_nx = timed(lambda: run(G))
             got, t_fl = timed(lambda: run(G, backend="flint"))
             sys.stdout.write(f"{label:32} {t_nx:9.2f}s {t_fl:9.3f}s {t_nx / t_fl:7.1f}x  {got == ref}\n")
