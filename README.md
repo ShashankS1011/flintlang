@@ -1,77 +1,91 @@
-# Flint
+<h1 align="center">Flint</h1>
 
-Python, the language AI agents write best, running at native speed with zero code changes.
+<p align="center">
+  <b>Your Python, at native speed. Same code, same answers.</b>
+</p>
 
-The first thing built on it is **nx-flint**, a [NetworkX backend](https://networkx.org/documentation/stable/reference/backends.html):
-NetworkX's algorithms run 27-52x faster on real graphs, and the results are identical to NetworkX's, bit for bit.
+<p align="center">
+  <a href="https://github.com/okarin1511/flintlang/actions/workflows/ci.yml"><img src="https://github.com/okarin1511/flintlang/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/platform-macOS-lightgrey" alt="macOS">
+  <img src="https://img.shields.io/badge/status-v0.1%2C%20early-orange" alt="v0.1">
+</p>
+
+Flint is a compiler for Python. It turns ordinary Python into native code through C++, and anything
+it can't compile exactly keeps running in CPython. You don't learn a new language or add annotations,
+and you never get a different answer: **any difference from what Python prints is a bug.**
+
+The first thing built on it is **nx-flint**, a backend that makes [NetworkX](https://networkx.org)
+**27–52x faster on its expensive algorithms**, with results identical to NetworkX's bit for bit.
 
 ```python
 import networkx as nx
-nx.betweenness_centrality(G, backend="flint")   # one call
-nx.config.backend_priority = ["flint"]           # or every supported call, no code changes
+
+nx.closeness_centrality(G, backend="flint")   # one call
+nx.config.backend_priority = ["flint"]         # or every supported call, no other changes
 ```
 
-## nx-flint vs NetworkX
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speedup-dark.svg">
+    <img src="docs/speedup-light.svg" alt="nx-flint speedup over NetworkX: closeness 39x and 42x, betweenness 34x and 37x, clustering 52x and 27x, transitivity 49x and 27x, triangles 10x and 6x, core_number 6x and 6x, on the SNAP facebook and astro-ph graphs" width="760">
+  </picture>
+</p>
 
-Real graphs from [SNAP](https://snap.stanford.edu/data/), Apple M-series, times include converting the
-graph. Reproduce with `make bench-nx`; every row also checks that the result equals NetworkX's.
+On the 19k-node astro-ph collaboration graph, `closeness_centrality` goes from **7 minutes to 10 seconds**.
 
-| | facebook (4k nodes, 88k edges) | | | astro-ph (19k nodes, 198k edges) | | |
-|---|---:|---:|---:|---:|---:|---:|
-| | networkx | nx-flint | | networkx | nx-flint | |
-| betweenness_centrality (k=300) | 3.24s | 0.095s | **34x** | 21.75s | 0.585s | **37x** |
-| closeness_centrality | 15.78s | 0.403s | **39x** | 423.41s | 10.05s | **42x** |
-| clustering | 0.95s | 0.018s | **52x** | 1.56s | 0.058s | **27x** |
-| transitivity | 0.96s | 0.020s | **49x** | 1.58s | 0.059s | **27x** |
-| triangles | 0.17s | 0.018s | 10x | 0.28s | 0.050s | 6x |
-| core_number | 0.04s | 0.007s | 6x | 0.22s | 0.038s | 6x |
+## Why Flint
 
-Implemented: `betweenness_centrality`, `closeness_centrality`, `triangles`, `clustering`,
-`average_clustering`, `transitivity`, `core_number`. Calls it can't serve exactly (edge weights,
-multigraphs, directed clustering) are declined and NetworkX runs them itself. NetworkX's own test
-files for these algorithms pass with every graph routed to this backend (185 passed, `make test-nx-upstream`).
+- **Python is what AI agents write best.** In our benchmark of Claude writing six CPU-heavy tasks in
+  each language, it used fewer output tokens writing Flint than writing Python (367 vs 438 median), and
+  the result ran within **1.7x of the fastest language**. Plain Python was **12.9x** behind.
+- **Nothing to rewrite.** Flint reads Python with Python's own parser and infers the types from how
+  values are used. A Flint program is a Python program.
+- **Nothing breaks.** Classes, exceptions, numpy and every other library keep running in CPython.
+  Flint only takes over the loops it can prove give the same result.
 
-The kernels in [`packages/nx-flint/src/nx_flint/kernels.py`](packages/nx-flint/src/nx_flint/kernels.py)
-are plain Python that follows NetworkX's algorithms step for step. Flint compiles them.
+## How it works
 
-## What Flint is
-
-Flint compiles Python syntax to native code (C++ via clang), and falls back to CPython for anything it
-can't compile exactly. There is no new syntax to learn: a Flint program is a Python program.
-
-- **Whole programs** that fit Flint's typed subset compile to one native binary.
-  [`FLINT.md`](packages/flint/src/flintlang/FLINT.md) is the one-page language reference.
-- **Any other Python program** runs in CPython, with each loop-heavy function compiled natively on its
-  first call for the argument types it actually gets (hybrid mode). Anything Flint can't do exactly
-  (an int past 64 bits, non-ASCII text, a function that mutates what it was given) stays in Python, so
-  answers never change.
-- **Libraries** use the same machinery through `@flintlang.jit`, which is how nx-flint works.
-- **Browsers**: `flint build --web` compiles to WebAssembly (needs `em++`).
-
-Why Python syntax: in our benchmark of Claude writing 6 CPU-heavy tasks in each language, its Flint used
-fewer output tokens than its Python (367 vs 438 median) and ran within 1.7x of the fastest language,
-against Python's 12.9x. Models already write Python fluently; the speed comes from the compiler.
-
-## Quickstart
-
-Needs macOS with Xcode command line tools (`clang++`) and [uv](https://docs.astral.sh/uv/).
-
+```mermaid
+flowchart LR
+    A[your .py] --> B{fits the typed subset?}
+    B -- yes --> C[one native binary]
+    B -- no --> D[CPython runs it]
+    D --> E[each loop-heavy function compiles natively on its first call, for the types it gets]
+    E -- "an int past 64 bits, non-ASCII text, a mutated argument" --> F[that call runs in Python]
 ```
+
+- **Whole programs** that fit the typed subset compile to one binary (C++ via clang, about 0.3s, cached).
+- **Hybrid mode** handles every other program: CPython runs it, and each function with a loop is
+  compiled to a CPython extension the first time it's called, specialised to the argument types it
+  actually receives.
+- **Libraries** mark their hot functions with `@flintlang.jit`. That's how nx-flint works: its
+  [kernels](packages/nx-flint/src/nx_flint/kernels.py) are plain Python that follows NetworkX's
+  algorithms step for step.
+- **Browsers:** `flint build --web` compiles the same code to WebAssembly.
+
+## Try it
+
+You need macOS with the Xcode command line tools (`clang++`) and [uv](https://docs.astral.sh/uv/).
+
+```bash
 git clone https://github.com/okarin1511/flintlang && cd flintlang
-make setup                     # .venv with both packages installed editable
-make test                      # Flint, nx-flint, and NetworkX's own tests on the flint backend
-make bench-nx                  # the table above (downloads two SNAP graphs once)
+make setup        # a .venv with flintlang and nx-flint installed
+make test         # Flint, nx-flint, and NetworkX's own test suite on the flint backend
+make bench-nx     # reproduces the chart above (downloads two SNAP graphs once)
 ```
 
-Then:
+Run your own code:
 
+```bash
+.venv/bin/flint run app.py                # compiles what it can, runs the rest in CPython
+FLINT_REPORT=1 .venv/bin/flint run app.py # shows which functions ran natively, and why not
+.venv/bin/flint build app.py -o app       # a standalone binary, if the whole program fits
+.venv/bin/flint init                      # make Claude Code write Flint in this project
 ```
-.venv/bin/flint run app.py [args]     compile (cached) and run; hybrid when it doesn't compile whole
-.venv/bin/flint build app.py -o app   native binary
-.venv/bin/flint emit app.py           the generated C++
-.venv/bin/flint init [dir]            make Claude Code write Flint in that project
-FLINT_REPORT=1 flint run app.py       show which functions ran natively in hybrid mode
-```
+
+Or speed up one function in a library:
 
 ```python
 from flintlang import jit
@@ -84,24 +98,55 @@ def total(xs: list[int]) -> int:
     return s
 ```
 
+## nx-flint in detail
+
+<details>
+<summary>Full benchmark table</summary>
+
+Real graphs from [SNAP](https://snap.stanford.edu/data/), Apple M-series. Times include converting
+the graph, and every row checks that the result equals NetworkX's. Timings vary by about 10% between runs.
+
+| | facebook (4k nodes, 88k edges) | | | astro-ph (19k nodes, 198k edges) | | |
+|---|---:|---:|---:|---:|---:|---:|
+| | networkx | nx-flint | | networkx | nx-flint | |
+| betweenness_centrality (k=300) | 3.24s | 0.095s | **34x** | 21.75s | 0.585s | **37x** |
+| closeness_centrality | 15.78s | 0.403s | **39x** | 423.41s | 10.05s | **42x** |
+| clustering | 0.95s | 0.018s | **52x** | 1.56s | 0.058s | **27x** |
+| transitivity | 0.96s | 0.020s | **49x** | 1.58s | 0.059s | **27x** |
+| triangles | 0.17s | 0.018s | 10x | 0.28s | 0.050s | 6x |
+| core_number | 0.04s | 0.007s | 6x | 0.22s | 0.038s | 6x |
+
+</details>
+
+- **Implemented:** `betweenness_centrality`, `closeness_centrality`, `triangles`, `clustering`,
+  `average_clustering`, `transitivity`, `core_number`.
+- **Declined, so NetworkX runs them itself:** edge weights, multigraphs, directed clustering.
+  These are still correct, just not faster.
+- **Checked against NetworkX's own tests:** its test files for these algorithms pass with every graph
+  routed to this backend (185 passed, `make test-nx-upstream`).
+
 ## Honest limits
 
-- **macOS only, so far.** CI runs on macOS; Linux is untested. Contributions welcome.
-- **nx-flint covers seven functions**, unweighted only. Weighted calls go back to NetworkX (correct, not faster).
-- **The first call compiles** (a few seconds per kernel). Builds are cached in `~/.cache/flint`.
-- **Hybrid granularity is the function.** One unsupported line in a big `main()` keeps that whole
-  function in CPython, so a program written as one big function may see little speedup.
-- **Not in the compiled subset**: classes, exceptions, generators, nested functions, functions as
-  values, `*args`/`**kwargs`, `None` values, big ints. Code using them runs in CPython.
-- **Native whole-program builds use 64-bit ints that wrap** and treat `str` as bytes. Hybrid mode and
-  `@jit` check for overflow and non-ASCII input and fall back to CPython instead.
-- It is version 0.1. Expect rough edges and report them.
+- **macOS only so far.** CI runs on macOS; Linux is untested ([#3](https://github.com/okarin1511/flintlang/issues/3)).
+- **The compiled subset is small:** no classes, exceptions, generators or nested functions natively.
+  Code that uses them runs in CPython: correct, but not faster.
+- **Hybrid works per function.** One unsupported line in a big `main()` keeps that whole function in
+  CPython ([#6](https://github.com/okarin1511/flintlang/issues/6)).
+- **Whole-program builds still differ from Python in two places:** ints are 64-bit and strings are
+  bytes. Hybrid mode and `@jit` already check for both and fall back. Closing the gap in whole-program
+  builds is the current work.
+- **The first call compiles,** which takes a few seconds per kernel. Builds are cached in `~/.cache/flint`.
 
-## Layout
+## Contributing
+
+Issues labelled [good first issue](https://github.com/okarin1511/flintlang/labels/good%20first%20issue)
+are scoped, with acceptance tests. See [CONTRIBUTING.md](CONTRIBUTING.md). The rule for every change:
+if `flint run` and `python3` print different things, that's a bug.
 
 ```
-packages/flint      the compiler (flintlang): compiler.py, hybrid.py, runtime/*.h, tests/, examples/
-packages/nx-flint   the NetworkX backend: src/nx_flint, tests/, bench/bench.py
+packages/flint      the compiler: compiler.py, hybrid.py, runtime/*.h, tests/, examples/
+packages/nx-flint   the NetworkX backend: src/nx_flint, tests/, bench/
+docs/               README assets (make_chart.py draws the chart from the table)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [Apache-2.0](LICENSE).
+Licensed under [Apache-2.0](LICENSE).
