@@ -1301,10 +1301,21 @@ inline Str g_in;
 inline i64 g_pos = 0;
 inline bool g_loaded = false;
 inline Str (*g_in_hook)() = nullptr;
+// Native strings are bytes with ASCII semantics: non-ASCII text from outside moves the run to CPython.
+inline bool all_ascii(const char* p, i64 n) {
+  i64 i = 0;
+  uint64_t acc = 0;
+  for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); acc |= w; }
+  for (; i < n; i++) acc |= (unsigned char)p[i];
+  return (acc & 0x8080808080808080ULL) == 0;
+}
+inline void need_ascii(const char* p, i64 n, const char* where) {
+  if (!all_ascii(p, n)) beyond_native(where);
+}
 inline void load_in() {
   if (g_loaded) return;
   g_loaded = true;
-  if (g_in_hook) { g_in = g_in_hook(); return; }
+  if (g_in_hook) { g_in = g_in_hook(); need_ascii(g_in.p, g_in.n, "non-ASCII text on stdin"); return; }
   size_t cap = 1 << 20, n = 0;
   char* b = (char*)malloc(cap);
   while (true) {
@@ -1314,6 +1325,7 @@ inline void load_in() {
     n += (size_t)r;
   }
   g_in = Str(b, (i64)n);
+  need_ascii(g_in.p, g_in.n, "non-ASCII text on stdin");
 }
 inline Str read_all() { load_in(); Str r(g_in.p + g_pos, g_in.n - g_pos); g_pos = g_in.n; return r; }
 inline bool has_line() { load_in(); return g_pos < g_in.n; }
@@ -1383,6 +1395,7 @@ inline File f_open(Str path, Str mode) {
   size_t n;
   while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.append(buf, n);
   fclose(fp);
+  need_ascii(data.data(), (i64)data.size(), "non-ASCII text in a file");
   r.f->data = mkstr(data);
   return r;
 }
@@ -1711,7 +1724,11 @@ inline i64 s_ord_at(Str s, i64 i) {
   return (unsigned char)s.p[i];
 }
 inline bool is_ch(Str s, char c) { return s.n == 1 && s.p[0] == c; }
-inline Str chr_(i64 c) { if (c < 0 || c > 255) die("ValueError", "chr() arg not in range(256) (Flint strings are bytes)"); return ch1((unsigned char)c); }
+inline Str chr_(i64 c) {
+  if (c < 0 || c > 0x10ffff) die("ValueError", "chr() arg not in range(0x110000)");
+  if (c > 127) beyond_native("chr() of a non-ASCII code point");
+  return ch1((unsigned char)c);
+}
 inline i64 ord_(Str s) { if (s.n != 1) die("TypeError", "ord() expected a character"); return (unsigned char)s.p[0]; }
 inline List<Str> s_chars(Str s) { List<Str> r; r.v->reserve((size_t)s.n); for (i64 i = 0; i < s.n; i++) r.v->push_back(ch1((unsigned char)s.p[i])); return r; }
 
@@ -1922,7 +1939,10 @@ template <> inline void Set<Str>::update(Str str) const { for (i64 i = 0; i < st
 inline Set<Str> set_from(Str s) { Set<Str> r; r.update(s); return r; }
 
 inline List<Str> g_argv;
-inline void set_argv(int argc, char** argv) { for (int i = 0; i < argc; i++) g_argv.append(Str(argv[i], (i64)strlen(argv[i]))); }
+inline void set_argv(int argc, char** argv) {
+  for (int i = 0; i < argc; i++) g_argv.append(Str(argv[i], (i64)strlen(argv[i])));
+  for (int i = 1; i < argc; i++) need_ascii(argv[i], (i64)strlen(argv[i]), "non-ASCII text in the arguments");
+}
 
 #if !defined(FLINT_EXT) && !defined(__EMSCRIPTEN__)
 // `flint run` passes FLINT_RERUN = "<python>\n<script>\n<pythonpath>". The rerun gets the same argv and

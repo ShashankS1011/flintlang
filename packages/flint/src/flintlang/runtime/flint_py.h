@@ -86,6 +86,7 @@ inline Str py_str(const Py& p) {
   Py_ssize_t n;
   const char* c = PyUnicode_AsUTF8AndSize(s.o, &n);
   if (!c) py_fail();
+  need_ascii(c, (i64)n, "non-ASCII text from a Python library");
   return mkstr(std::string(c, (size_t)n));
 }
 inline bool truthy(const Py& p) { int r = PyObject_IsTrue(p.o); if (r < 0) py_fail(); return r; }

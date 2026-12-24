@@ -292,6 +292,12 @@ def assigned_names(body):
     return names - glob, glob
 
 
+def ascii_only(node, v):
+    """Native strings are bytes with ASCII semantics, so non-ASCII text is left to CPython."""
+    if any(c > 127 for c in (v.encode("utf-8", "surrogatepass") if isinstance(v, str) else v)):
+        raise FlintError(node, "non-ASCII text is not in native Flint yet (it runs in CPython)")
+
+
 def cstr(s):
     b = s.encode("utf-8") if isinstance(s, str) else s
     out = []
@@ -487,7 +493,8 @@ class Compiler:
             if isinstance(s, t):
                 raise FlintError(s, msg, fix)
         if isinstance(s, ast.Expr):
-            self.ex(s.value)
+            if not isinstance(s.value, ast.Constant):  # a docstring is not code
+                self.ex(s.value)
         elif isinstance(s, ast.With):
             for item in s.items:
                 v = self.ex(item.context_expr)
@@ -625,6 +632,7 @@ class Compiler:
             if isinstance(v, float):
                 return mk("float")
             if isinstance(v, (str, bytes)):
+                ascii_only(n, v)
                 return mk("str")
             if v is None:
                 return mk("none")
@@ -779,6 +787,8 @@ class Compiler:
             return self.i_comp(n)
         if isinstance(n, ast.JoinedStr):
             for v in n.values:
+                if isinstance(v, ast.Constant):
+                    ascii_only(v, v.value)
                 if isinstance(v, ast.FormattedValue):
                     self.ex(v.value)
                     if v.format_spec is not None:
