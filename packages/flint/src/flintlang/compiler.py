@@ -1737,8 +1737,7 @@ class Compiler:
             dd = self.fresh("_d")
             out.append(f"{ind}auto {dd} = {self.g(it.func.value)};")
             dt = self.t(it.func.value)
-            out.append(f"{ind}for (size_t {i} = 0; {i} < {dd}.d->keys.size(); {i}++) {{")
-            out.append(f"{ind}  if ({dd}.d->dead[{i}]) continue;")
+            self.g_dict_loop(dd, i, out, ind)
             kt, vt = arg(dt, 0), arg(dt, 1)
             k = f"{dd}.d->keys[{i}]"
             v = f"({self.ct(vt)}){dd}.d->vals[{i}]"
@@ -1790,10 +1789,8 @@ class Compiler:
             out.append(f"{ind}  if ({i} > {tmp}.s->mask) break;")
             body(out, d + 1, f"{tmp}.s->table[{i}].key", arg(t, 0))
         elif k == "dict":
-            m = f"{tmp}.d"
-            out.append(f"{ind}for (size_t {i} = 0; {i} < {m}->keys.size(); {i}++) {{")
-            out.append(f"{ind}  if ({m}->dead[{i}]) continue;")
-            body(out, d + 1, f"{m}->keys[{i}]", arg(t, 0))
+            self.g_dict_loop(tmp, i, out, ind)
+            body(out, d + 1, f"{tmp}.d->keys[{i}]", arg(t, 0))
         elif k == "tuple":
             raise FlintError(it, "looping over a tuple is not in Flint v0", "use a list: for x in [a, b, c]")
         elif k == "iter":
@@ -1802,6 +1799,15 @@ class Compiler:
         else:
             raise FlintError(it, f"cannot loop over a {show(t)}")
         out.append(f"{ind}}}")
+
+    def g_dict_loop(self, dv, i, out, ind):
+        """Opens a loop over a dict's live entries that stops, as Python does, if the dict changes size."""
+        n0 = self.fresh("_n")
+        out.append(f"{ind}i64 {n0} = {dv}.d->live;")
+        out.append(f"{ind}for (size_t {i} = 0;; {i}++) {{")
+        out.append(f'{ind}  if ({dv}.d->live != {n0}) die("RuntimeError", "dictionary changed size during iteration");')
+        out.append(f"{ind}  if ({i} >= {dv}.d->keys.size()) break;")
+        out.append(f"{ind}  if ({dv}.d->dead[{i}]) continue;")
 
     def g_loop_enum(self, src, body, start, out, d):
         ind = "  " * d
