@@ -74,3 +74,20 @@ def test_fallback_reports_the_real_reason(tmp_path):
     how = {name: v for (mod, name, sig), v in flintlang.jit_report().items() if mod == m.__name__}
     assert "argument 'words'" in how["upper_count"]
     assert "int outgrew 64 bits" in how["square_sum"]
+
+
+def test_missing_headers_is_loud(tmp_path, capsys, monkeypatch):
+    from flintlang import hybrid
+    monkeypatch.setattr(hybrid, "has_python_headers", lambda: False)
+    m = load(tmp_path, """
+        from flintlang import jit
+
+        @jit
+        def total3(xs: list[int]) -> int:
+            s = 0
+            for x in xs:
+                s += x
+            return s
+    """)
+    assert m.total3([1, 2]) == 3
+    assert "no Python.h" in capsys.readouterr().err

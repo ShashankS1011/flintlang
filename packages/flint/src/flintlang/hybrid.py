@@ -117,6 +117,20 @@ def mutates_params(fn, tainted=None, fns=None, seen=None):
     return False
 
 
+_warned = set()
+
+
+def warn_once(msg):
+    if msg not in _warned:
+        _warned.add(msg)
+        sys.stderr.write(msg + "\n")
+
+
+def has_python_headers():
+    import sysconfig
+    return os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h"))
+
+
 def is_jit(d):
     return (isinstance(d, ast.Name) and d.id == "jit") or (isinstance(d, ast.Attribute) and d.attr == "jit")
 
@@ -155,6 +169,10 @@ class Hybrid:
         return [self.defs[n] for n in self.defs if n in seen]
 
     def compile(self, name, sig):
+        if not has_python_headers():
+            warn_once(f"flint: {sys.executable} has no Python.h, so nothing compiles natively and everything runs "
+                      "in plain Python. Use a Python with development headers (python.org, Homebrew or uv).")
+            return self.no(name, sig, "this Python has no development headers (Python.h)")
         fns = self.closure(name)
         by_name = {f.name: f for f in fns}
         # Only containers that come from Python matter: callees may change what the compiled code created itself.
@@ -189,6 +207,9 @@ class Hybrid:
             return self.no(name, sig, f"line {e.line + self.defs[name].lineno - target.lineno}: {e.msg}"
                            if e.line else e.msg)
         except Exception as e:  # noqa: BLE001 - a backend failure must not break the program
+            # Unlike an unsupported construct, this is Flint's fault: say so even without FLINT_REPORT.
+            warn_once(f"flint: internal error compiling {name}(); it runs in Python (please report it: "
+                      f"https://github.com/okarin1511/flintlang/issues)\n  {str(e).splitlines()[0]}")
             return self.no(name, sig, str(e).splitlines()[0])
         spec = importlib.util.spec_from_file_location(modname, so)
         m = importlib.util.module_from_spec(spec)
