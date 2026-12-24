@@ -126,6 +126,12 @@ struct Str {
   Str() = default;
   constexpr Str(const char* s, i64 len) : p(s), n(len) {}
 };
+// bytes: the same storage as str, a different Python type (b'..' when printed, ints when indexed).
+struct Bytes : Str {
+  Bytes() = default;
+  constexpr Bytes(const char* s, i64 len) : Str(s, len) {}
+  explicit Bytes(Str x) : Str(x) {}
+};
 inline Str mkstr(const std::string& s) {
   char* m = (char*)bump(s.size() + 1);
   memcpy(m, s.data(), s.size());
@@ -1105,6 +1111,23 @@ inline void put(std::string& o, double x) {
     o += std::to_string(std::abs(ex));
   }
 }
+inline void putr(std::string& o, Bytes s) {  // bytes repr: b'...' with \xNN for anything not printable ASCII
+  bool dq = memchr(s.p, '\'', (size_t)s.n) && !memchr(s.p, '"', (size_t)s.n);
+  char q = dq ? '"' : '\'';
+  o += 'b';
+  o += q;
+  for (i64 i = 0; i < s.n; i++) {
+    unsigned char c = (unsigned char)s.p[i];
+    if (c == q || c == '\\') { o += '\\'; o += (char)c; }
+    else if (c == '\n') o += "\\n";
+    else if (c == '\t') o += "\\t";
+    else if (c == '\r') o += "\\r";
+    else if (c < 32 || c >= 127) { char b[5]; snprintf(b, sizeof b, "\\x%02x", c); o += b; }
+    else o += (char)c;
+  }
+  o += q;
+}
+inline void put(std::string& o, Bytes s) { putr(o, s); }
 inline void putr(std::string& o, Str s) {
   bool dq = memchr(s.p, '\'', (size_t)s.n) && !memchr(s.p, '"', (size_t)s.n);
   char q = dq ? '"' : '\'';
@@ -1315,7 +1338,7 @@ inline void need_ascii(const char* p, i64 n, const char* where) {
 inline void load_in() {
   if (g_loaded) return;
   g_loaded = true;
-  if (g_in_hook) { g_in = g_in_hook(); need_ascii(g_in.p, g_in.n, "non-ASCII text on stdin"); return; }
+  if (g_in_hook) { g_in = g_in_hook(); return; }
   size_t cap = 1 << 20, n = 0;
   char* b = (char*)malloc(cap);
   while (true) {
@@ -1325,32 +1348,52 @@ inline void load_in() {
     n += (size_t)r;
   }
   g_in = Str(b, (i64)n);
-  need_ascii(g_in.p, g_in.n, "non-ASCII text on stdin");
 }
-inline Str read_all() { load_in(); Str r(g_in.p + g_pos, g_in.n - g_pos); g_pos = g_in.n; return r; }
-inline bool has_line() { load_in(); return g_pos < g_in.n; }
-inline Str read_line_nl() {
-  load_in();
-  i64 s = g_pos;
-  const char* nl = (const char*)memchr(g_in.p + s, '\n', (size_t)(g_in.n - s));
-  i64 e = nl ? nl - g_in.p + 1 : g_in.n;
-  g_pos = e;
-  return Str(g_in.p + s, e - s);
+// Text mode, as Python's: ASCII only (else the run moves to CPython), and universal newlines
+// (\r\n and a lone \r read as \n).
+inline Str text_of(Str raw, const char* where) {
+  need_ascii(raw.p, raw.n, where);
+  if (!memchr(raw.p, '\r', (size_t)raw.n)) return raw;
+  std::string o;
+  o.reserve((size_t)raw.n);
+  for (i64 i = 0; i < raw.n; i++) {
+    if (raw.p[i] == '\r') { o += '\n'; if (i + 1 < raw.n && raw.p[i + 1] == '\n') i++; }
+    else o += raw.p[i];
+  }
+  return mkstr(o);
 }
+inline Str g_text;
+inline i64 g_tpos = 0;
+inline bool g_text_ready = false;
+inline void text_in() { if (!g_text_ready) { load_in(); g_text = text_of(g_in, "non-ASCII text on stdin"); g_text_ready = true; } }
+inline Str line_at(Str buf, i64& pos) {
+  i64 s = pos;
+  const char* nl = (const char*)memchr(buf.p + s, '\n', (size_t)(buf.n - s));
+  i64 e = nl ? nl - buf.p + 1 : buf.n;
+  pos = e;
+  return Str(buf.p + s, e - s);
+}
+inline Str read_all() { text_in(); Str r(g_text.p + g_tpos, g_text.n - g_tpos); g_tpos = g_text.n; return r; }
+inline bool has_line() { text_in(); return g_tpos < g_text.n; }
+inline Str read_line_nl() { text_in(); return line_at(g_text, g_tpos); }
 inline Str read_line() {
   if (!has_line()) die("EOFError", "EOF when reading a line");
   Str l = read_line_nl();
   if (l.n && l.p[l.n - 1] == '\n') l.n--;
-  if (l.n && l.p[l.n - 1] == '\r') l.n--;
   return l;
 }
 inline List<Str> s_splitlines(Str s, bool keepends = false);
 inline List<Str> read_lines() { List<Str> r; while (has_line()) r.append(read_line_nl()); return r; }
+// sys.stdin.buffer: the raw bytes
+inline Bytes read_all_b() { load_in(); Bytes r(g_in.p + g_pos, g_in.n - g_pos); g_pos = g_in.n; return r; }
+inline bool has_line_b() { load_in(); return g_pos < g_in.n; }
+inline Bytes read_line_b() { load_in(); return Bytes(line_at(g_in, g_pos)); }
+inline List<Bytes> read_lines_b() { List<Bytes> r; while (has_line_b()) r.append(read_line_b()); return r; }
 
 // ---------- files: read mode loads the whole file; write mode buffers until close
 
 struct File {
-  struct Impl { Str data; i64 pos = 0; FILE* w = nullptr; std::string buf; };
+  struct Impl { Str data; i64 pos = 0; FILE* w = nullptr; std::string buf; bool binary = false; };
   Rc<Impl> f;
   File() : f(Rc<Impl>::make()) {}
   Str read() const { Str r(f->data.p + f->pos, f->data.n - f->pos); f->pos = f->data.n; return r; }
@@ -1395,8 +1438,8 @@ inline File f_open(Str path, Str mode) {
   size_t n;
   while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.append(buf, n);
   fclose(fp);
-  need_ascii(data.data(), (i64)data.size(), "non-ASCII text in a file");
-  r.f->data = mkstr(data);
+  r.f->binary = m.find('b') != std::string::npos;
+  r.f->data = r.f->binary ? mkstr(data) : text_of(mkstr(data), "non-ASCII text in a file");
   return r;
 }
 
@@ -1695,6 +1738,79 @@ inline Str s_join(Str sep, const List<Str>& l) {
   for (size_t i = 0; i < l.v->size(); i++) { if (i) o.append(sep.p, (size_t)sep.n); o.append((*l.v)[i].p, (size_t)(*l.v)[i].n); }
   return mkstr(o);
 }
+// bytes methods that differ from str's: whitespace is only \t\n\v\f\r and space, lines end only at
+// \n, \r and \r\n, and results are bytes.
+struct BWsTab { bool t[256]; constexpr BWsTab() : t() { t[(int)' '] = t[(int)'\n'] = t[(int)'\t'] = t[(int)'\r'] = t[11] = t[12] = true; } };
+inline constexpr BWsTab g_bws{};
+inline bool isbws(char c) { return g_bws.t[(unsigned char)c]; }
+inline List<Bytes> as_bytes(const List<Str>& l) { List<Bytes> r; r.v->reserve(l.v->size()); for (auto& x : *l.v) r.v->push_back(Bytes(x)); return r; }
+inline List<Bytes> b_split_ws(Str s, i64 maxsplit = -1) {
+  List<Bytes> r;
+  const char* p = s.p;
+  const char* e = s.p + s.n;
+  if (maxsplit < 0) r.v->reserve(s.n < 4096 ? 8 : (size_t)(s.n / 8));
+  while (true) {
+    while (p < e && isbws(*p)) p++;
+    if (p >= e) break;
+    if (maxsplit == 0) { r.v->push_back(Bytes(p, e - p)); break; }
+    const char* q = p;
+    while (q < e && !isbws(*q)) q++;
+    r.v->push_back(Bytes(p, q - p));
+    p = q;
+    if (maxsplit > 0) maxsplit--;
+  }
+  return r;
+}
+inline List<Bytes> b_rsplit_ws(Str s, i64 maxsplit = -1) {
+  List<Bytes> r;
+  const char* p = s.p;
+  const char* e = s.p + s.n;
+  while (true) {
+    while (e > p && isbws(e[-1])) e--;
+    if (e <= p) break;
+    if (maxsplit == 0) { r.v->push_back(Bytes(p, e - p)); break; }
+    const char* q = e;
+    while (q > p && !isbws(q[-1])) q--;
+    r.v->push_back(Bytes(q, e - q));
+    e = q;
+    if (maxsplit > 0) maxsplit--;
+  }
+  std::reverse(r.v->begin(), r.v->end());
+  return r;
+}
+inline List<Bytes> b_split(Str s, Str sep, i64 maxsplit = -1) { return as_bytes(s_split(s, sep, maxsplit)); }
+inline List<Bytes> b_rsplit(Str s, Str sep, i64 maxsplit = -1) { return as_bytes(s_rsplit(s, sep, maxsplit)); }
+inline List<Bytes> b_splitlines(Str s, bool keepends = false) {
+  List<Bytes> r;
+  i64 i = 0;
+  while (i < s.n) {
+    i64 j = i;
+    while (j < s.n && s.p[j] != '\n' && s.p[j] != '\r') j++;
+    i64 eol = j;
+    if (j < s.n) j += (s.p[j] == '\r' && j + 1 < s.n && s.p[j + 1] == '\n') ? 2 : 1;
+    r.v->push_back(Bytes(s.p + i, (keepends ? j : eol) - i));
+    i = j;
+  }
+  return r;
+}
+inline Bytes b_strip(Str s) { i64 a = 0, b = s.n; while (a < b && isbws(s.p[a])) a++; while (b > a && isbws(s.p[b - 1])) b--; return Bytes(s.p + a, b - a); }
+inline Bytes b_lstrip(Str s) { i64 a = 0; while (a < s.n && isbws(s.p[a])) a++; return Bytes(s.p + a, s.n - a); }
+inline Bytes b_rstrip(Str s) { i64 b = s.n; while (b > 0 && isbws(s.p[b - 1])) b--; return Bytes(s.p, b); }
+inline bool b_isspace(Str s) { if (!s.n) return false; for (i64 i = 0; i < s.n; i++) if (!isbws(s.p[i])) return false; return true; }
+inline std::tuple<Bytes, Bytes, Bytes> b_partition(Str s, Str sep) {
+  auto t = s_partition(s, sep);
+  return {Bytes(std::get<0>(t)), Bytes(std::get<1>(t)), Bytes(std::get<2>(t))};
+}
+inline std::tuple<Bytes, Bytes, Bytes> b_rpartition(Str s, Str sep) {
+  auto t = s_rpartition(s, sep);
+  return {Bytes(std::get<0>(t)), Bytes(std::get<1>(t)), Bytes(std::get<2>(t))};
+}
+inline Bytes b_join(Str sep, const List<Bytes>& l) {
+  std::string o;
+  for (size_t i = 0; i < l.v->size(); i++) { if (i) o.append(sep.p, (size_t)sep.n); o.append((*l.v)[i].p, (size_t)(*l.v)[i].n); }
+  return Bytes(mkstr(o));
+}
+inline Str b_decode(Str s) { need_ascii(s.p, s.n, "non-ASCII text decoded from bytes"); return s; }
 inline Str s_add(Str a, Str b) { std::string o(a.p, (size_t)a.n); o.append(b.p, (size_t)b.n); return mkstr(o); }
 inline Str s_mul(Str a, i64 n) { std::string o; for (i64 i = 0; i < n; i++) o.append(a.p, (size_t)a.n); return mkstr(o); }
 inline Str s_at(Str s, i64 i) {
@@ -1881,6 +1997,7 @@ template <class K, class V> List<K> to_list(const Dict<K, V>& d) { return d.keys
 template <class T> List<T> to_list(const Set<T>& s) { return s.keys(); }
 template <class T> List<T> to_list(const Deque<T>& q) { List<T> r; r.v->assign(q.d->v.begin() + q.d->head, q.d->v.end()); return r; }
 inline List<Str> to_list(Str s) { return s_chars(s); }
+inline List<i64> to_list(Bytes s) { List<i64> r; r.v->reserve((size_t)s.n); for (i64 i = 0; i < s.n; i++) r.v->push_back((unsigned char)s.p[i]); return r; }
 template <class T, class... Ts> List<T> to_list(const std::tuple<T, Ts...>& t) {
   List<T> r;
   std::apply([&](const auto&... x) { (r.append(x), ...); }, t);

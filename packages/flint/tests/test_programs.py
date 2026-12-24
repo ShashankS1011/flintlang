@@ -31,15 +31,14 @@ def test_matches_cpython(path, tmp_path):
     head = header(path)
     args = head[0].split(":", 1)[1].split() if head and head[0].startswith("# args:") else []
     stdin = path[:-3] + ".in"
-    data = open(stdin).read() if os.path.exists(stdin) else ""
+    data = open(stdin, "rb").read() if os.path.exists(stdin) else b""
     if "# flint: native" in head:
         b = subprocess.run([sys.executable, "-m", "flintlang", "build", path, "-o", str(tmp_path / "prog")],
                            capture_output=True, text=True, timeout=300)
         assert b.returncode == 0, "must compile as a whole program:\n" + b.stderr
-    want = subprocess.run([sys.executable, path] + args, input=data, capture_output=True, text=True, timeout=120,
-                          cwd=tmp_path)
+    want = subprocess.run([sys.executable, path] + args, input=data, capture_output=True, timeout=120, cwd=tmp_path)
     assert want.returncode == 0, want.stderr
     got = subprocess.run([sys.executable, "-m", "flintlang", "run", path] + args, input=data, capture_output=True,
-                         text=True, timeout=300, cwd=tmp_path)
+                         timeout=300, cwd=tmp_path)
     assert got.returncode == 0, got.stderr
     assert got.stdout == want.stdout

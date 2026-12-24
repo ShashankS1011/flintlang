@@ -363,7 +363,7 @@ class Compiler:
             if base is None:
                 return None
             full = f"{base}.{node.attr}"
-            return full.replace("sys.stdin.buffer", "sys.stdin").replace("sys.stdout.buffer", "sys.stdout")
+            return full
         return None
 
     # ----- inference driver
@@ -454,7 +454,7 @@ class Compiler:
         if isinstance(a, ast.Constant) and isinstance(a.value, str):
             a = ast.parse(a.value, mode="eval").body
         if isinstance(a, ast.Name):
-            simple = {"int": "int", "float": "float", "str": "str", "bool": "bool", "bytes": "str"}
+            simple = {"int": "int", "float": "float", "str": "str", "bool": "bool", "bytes": "bytes"}
             if a.id in simple:
                 return mk(simple[a.id])
             if a.id in ("list", "List"):
@@ -498,7 +498,7 @@ class Compiler:
         elif isinstance(s, ast.With):
             for item in s.items:
                 v = self.ex(item.context_expr)
-                if kind(v) not in ("file", "stdin", None):
+                if kind(v) not in ("file", "fileb", "stdin", None):
                     raise FlintError(s, "with only works with open(...) in Flint v0")
                 if item.optional_vars is not None:
                     self.i_assign(item.optional_vars, v)
@@ -631,9 +631,11 @@ class Compiler:
                 return mk("int")
             if isinstance(v, float):
                 return mk("float")
-            if isinstance(v, (str, bytes)):
+            if isinstance(v, str):
                 ascii_only(n, v)
                 return mk("str")
+            if isinstance(v, bytes):
+                return mk("bytes")
             if v is None:
                 return mk("none")
             raise FlintError(n, f"unsupported literal {v!r}")
@@ -667,6 +669,10 @@ class Compiler:
             c = self.canonical(n)
             if c in ("sys.stdin",):
                 return mk("stdin")
+            if c == "sys.stdin.buffer":
+                return mk("stdinb")
+            if c == "sys.stdout.buffer":
+                return mk("stdoutb")
             if c == "sys.stdout":
                 return mk("stdout")
             if c == "sys.stderr":
@@ -737,7 +743,7 @@ class Compiler:
                 for p in (n.slice.lower, n.slice.upper, n.slice.step):
                     if p is not None:
                         unify(self.ex(p), mk("int"), p)
-                if k in ("list", "str"):
+                if k in ("list", "str", "bytes"):
                     return c
                 if k is None:
                     return self.need(n, "the value being sliced")
@@ -748,6 +754,9 @@ class Compiler:
             if k == "str":
                 unify(self.ex(n.slice), mk("int"), n)
                 return mk("str")
+            if k == "bytes":
+                unify(self.ex(n.slice), mk("int"), n)
+                return mk("int")
             if k == "dict":
                 unify(arg(c, 0), self.ex(n.slice), n)
                 return arg(c, 1)
@@ -842,8 +851,10 @@ class Compiler:
                 return mk("float")  # int ** negative int is a float
             w = max(NUM[ka], NUM[kb], 1)
             return mk("float" if w == 2 else "int")
-        if isinstance(op, ast.Add) and ka == kb == "str":
-            return mk("str")
+        if isinstance(op, ast.Add) and ka == kb and ka in ("str", "bytes"):
+            return mk(ka)
+        if isinstance(op, ast.Mult) and {ka, kb} == {"bytes", "int"}:
+            return mk("bytes")
         if isinstance(op, ast.Add) and ka == kb == "list":
             unify(arg(a, 0), arg(b, 0), n)
             return a
@@ -932,8 +943,12 @@ class Compiler:
             return arg(t, 0)
         if k == "str":
             return mk("str")
+        if k == "bytes":
+            return mk("int")
         if k in ("stdin", "file"):
             return mk("str")
+        if k in ("stdinb", "fileb"):
+            return mk("bytes")
         if k == "py":
             return mk("py")
         if k == "tuple":
@@ -975,7 +990,7 @@ class Compiler:
                     if not isinstance(a, ast.Lambda):
                         self.ex(a)
                 return self.need(n, f"the object .{f.attr}() is called on")
-            if k not in ("file", "stdin", "stdout", "stderr"):
+            if k not in ("file", "fileb", "stdin", "stdinb", "stdout", "stdoutb", "stderr"):
                 check_args(n, f"{show(recv)}.{f.attr}", (k, f.attr))
                 kw = {k.arg: k.value for k in n.keywords}
             self.ck[id(n)] = ("m", k, f.attr)
@@ -1038,7 +1053,7 @@ class Compiler:
                 if k in kw:
                     self.ex(kw[k])
             if "file" in kw and self.canonical(kw["file"]) not in ("sys.stdout", "sys.stderr") \
-                    and kind(self.ex(kw["file"])) not in ("file", None):
+                    and kind(self.ex(kw["file"])) not in ("file", None):  # text files only, as in Python
                 raise FlintError(n, "print(file=...) takes sys.stdout, sys.stderr or an open file")
             return mk("none")
         if c in ("len",):
@@ -1179,6 +1194,15 @@ class Compiler:
             return mk("str")
         if c == "sys.stdin.readlines":
             return mk("list", mk("str"))
+        if c in ("sys.stdin.buffer.read", "sys.stdin.buffer.readline"):
+            return mk("bytes")
+        if c == "sys.stdin.buffer.readlines":
+            return mk("list", mk("bytes"))
+        if c == "sys.stdout.buffer.write":
+            unify(A(0), mk("bytes"), n)
+            return mk("none")
+        if c == "sys.stdout.buffer.flush":
+            return mk("none")
         if c in ("sys.stdout.write", "sys.stderr.write"):
             A(0)
             return mk("none")
@@ -1188,14 +1212,15 @@ class Compiler:
             if nargs >= 1 and isinstance(args[0], ast.Constant) and args[0].value == 0:
                 return mk("stdin")
             unify(A(0), mk("str"), n)
-            if nargs > 1:
-                A(1)
-            if "mode" in kw:
-                self.ex(kw["mode"])
+            mode = args[1] if nargs > 1 else kw.get("mode")
+            if mode is not None:
+                self.ex(mode)
+                if not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
+                    raise FlintError(n, "open() needs a literal mode in Flint v0")
             for k in ("encoding", "newline", "errors"):
                 if k in kw:
-                    self.ex(kw[k])
-            return mk("file")
+                    raise FlintError(n, f"open({k}=...) is not in Flint v0")
+            return mk("fileb" if mode is not None and "b" in mode.value else "file")
         if c == "next":
             t = A(0)
             return None if kind(t) is None else arg(t, 0)
@@ -1287,7 +1312,9 @@ class Compiler:
                 A(i)
             if m in ("split", "splitlines", "rsplit"):
                 return mk("list", mk("str"))
-            if m in ("strip", "lstrip", "rstrip", "lower", "upper", "replace", "decode", "encode", "capitalize",
+            if m == "encode":
+                return mk("bytes")
+            if m in ("strip", "lstrip", "rstrip", "lower", "upper", "replace", "capitalize",
                      "zfill", "title", "swapcase", "ljust", "rjust", "center", "removeprefix", "removesuffix",
                      "expandtabs", "casefold"):
                 return mk("str")
@@ -1307,6 +1334,29 @@ class Compiler:
                 for v in kw.values():
                     self.ex(v)
                 return mk("str")
+        if k == "bytes":
+            for a in args:
+                if kind(self.ex(a)) == "str" or (kind(self.ex(a)) == "tuple" and
+                                                  any(kind(x) == "str" for x in arg_list(self.ex(a)))):
+                    raise FlintError(n, f"bytes.{m}() given a str", "use bytes, e.g. b' '")
+            if m == "decode":
+                return mk("str")
+            if m == "join":
+                el = self.i_iter(args[0])
+                if el is not None and kind(el) not in (None, "bytes"):
+                    raise FlintError(n, "bytes.join needs bytes")
+                return mk("bytes")
+            if m in ("encode", "format", "casefold", "isdecimal", "isnumeric", "isidentifier", "isprintable"):
+                raise FlintError(n, f"bytes has no .{m}()")
+            r = self.i_method(n, mk("str"), "str", m, args, kw)
+            rk = kind(r)
+            if rk == "str":
+                return mk("bytes")
+            if rk == "list":
+                return mk("list", mk("bytes"))
+            if rk == "tuple":
+                return mk("tuple", mk("bytes"), mk("bytes"), mk("bytes"))
+            return r
         if k == "dict":
             kt, vt = arg(recv, 0), arg(recv, 1)
             if m == "get":
@@ -1371,7 +1421,8 @@ class Compiler:
                 return el
         if k == "file":
             for i in range(len(args)):
-                A(i)
+                if kind(A(i)) == "bytes":
+                    raise FlintError(n, "a text file given bytes")
             if m in ("read", "readline"):
                 return mk("str")
             if m == "readlines":
@@ -1383,6 +1434,27 @@ class Compiler:
                 return mk("str")
             if m == "readlines":
                 return mk("list", mk("str"))
+        if k == "stdinb":
+            if m in ("read", "readline"):
+                return mk("bytes")
+            if m == "readlines":
+                return mk("list", mk("bytes"))
+        if k == "fileb":
+            if m in ("read", "readline"):
+                return mk("bytes")
+            if m == "readlines":
+                return mk("list", mk("bytes"))
+            if m == "write":
+                unify(A(0), mk("bytes"), n)
+                return mk("none")
+            if m in ("close", "flush"):
+                return mk("none")
+        if k == "stdoutb":
+            if m == "write":
+                unify(A(0), mk("bytes"), n)
+                return mk("none")
+            if m == "flush":
+                return mk("none")
         if k in ("stdout", "stderr"):
             if m == "write":
                 A(0)
@@ -1406,6 +1478,8 @@ class Compiler:
             return "bool"
         if k == "str":
             return "Str"
+        if k == "bytes":
+            return "Bytes"
         if k == "list":
             return f"List<{self.ct(t.a[0])}>"
         if k == "set":
@@ -1418,7 +1492,7 @@ class Compiler:
             return f"Dict<{self.ct(t.a[0])}, {self.ct(t.a[1])}>"
         if k == "tuple":
             return "std::tuple<" + ", ".join(self.ct(x) for x in t.a) + ">"
-        if k == "file":
+        if k in ("file", "fileb"):
             return "File"
         if k == "none":
             return "void"
@@ -1604,7 +1678,7 @@ class Compiler:
                 code = self.g(item.context_expr)
                 if item.optional_vars is not None:
                     self.g_assign(item.optional_vars, code, self.t(item.context_expr), out, d + 1)
-                    if kind(self.t(item.context_expr)) == "file":
+                    if kind(self.t(item.context_expr)) in ("file", "fileb"):
                         closers.append(self.g(item.optional_vars))
             self.g_block(s.body, out, d + 1)
             for c in closers:
@@ -1724,6 +1798,8 @@ class Compiler:
                   ast.LShift: "<<", ast.RShift: ">>"}
         if tk == "str" and isinstance(op, ast.Add):
             body = f"{lhs} = s_add({lhs}, {v});"
+        elif tk == "bytes" and isinstance(op, ast.Add):
+            body = f"{lhs} = Bytes(s_add({lhs}, {v}));"
         elif tk == "list" and isinstance(op, ast.Add):
             body = f"{lhs}.extend({self.g_aslist(s.value)});"
         elif tk == "set" and type(op) in (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor):
@@ -1858,16 +1934,24 @@ class Compiler:
             body(out, d + 1, el_v, mk("py"))
             out.append(f"{ind}}} }}")
             return
-        if k == "file":
+        if k in ("file", "fileb"):
             fv = self.fresh("_f")
             out.append(f"{ind}auto {fv} = {self.g(it)};")
             out.append(f"{ind}while ({fv}.has_line()) {{")
-            body(out, d + 1, f"{fv}.readline()", mk("str"))
+            if k == "file":
+                body(out, d + 1, f"{fv}.readline()", mk("str"))
+            else:
+                body(out, d + 1, f"Bytes({fv}.readline())", mk("bytes"))
             out.append(f"{ind}}}")
             return
         if k == "stdin":
             out.append(f"{ind}while (has_line()) {{")
             body(out, d + 1, "read_line_nl()", mk("str"))
+            out.append(f"{ind}}}")
+            return
+        if k == "stdinb":
+            out.append(f"{ind}while (has_line_b()) {{")
+            body(out, d + 1, "read_line_b()", mk("bytes"))
             out.append(f"{ind}}}")
             return
         tmp = self.fresh("_l")
@@ -1879,6 +1963,9 @@ class Compiler:
         elif k == "str":
             out.append(f"{ind}for (i64 {i} = 0; {i} < {tmp}.n; {i}++) {{")
             body(out, d + 1, f"ch1((unsigned char){tmp}.p[{i}])", mk("str"))
+        elif k == "bytes":
+            out.append(f"{ind}for (i64 {i} = 0; {i} < {tmp}.n; {i}++) {{")
+            body(out, d + 1, f"(i64)(unsigned char){tmp}.p[{i}]", mk("int"))
         elif k == "set":
             # Python's order (the hash table's), and its error if the set changes size while looping
             n0 = self.fresh("_n")
@@ -1956,6 +2043,10 @@ class Compiler:
         k = kind(t)
         if k == "str" or k == "stdin":
             return mk("str")
+        if k == "bytes":
+            return mk("int")
+        if k in ("stdinb", "fileb"):
+            return mk("bytes")
         return arg(t, 0)
 
     def g_setarg(self, a):
@@ -2006,7 +2097,9 @@ class Compiler:
             if isinstance(v, float):
                 r = repr(v)
                 return {"inf": "INFINITY", "-inf": "(-INFINITY)", "nan": "NAN"}.get(r, r)
-            if isinstance(v, (str, bytes)):
+            if isinstance(v, bytes):
+                return "Bytes" + cstr(v)[3:]
+            if isinstance(v, str):
                 return cstr(v)
             raise FlintError(n, "None is only allowed as a statement-less return in Flint v0")
         if isinstance(n, ast.Name):
@@ -2073,6 +2166,8 @@ class Compiler:
                 sl = n.slice
                 p = [self.g(x) if x is not None else "NOARG" for x in (sl.lower, sl.upper)]
                 st = self.g(sl.step) if sl.step is not None else "1"
+                if k == "bytes":
+                    return f"Bytes(s_slice({c}, {p[0]}, {p[1]}, {st}))"
                 return f"{'s_slice' if k == 'str' else 'l_slice'}({c}, {p[0]}, {p[1]}, {st})"
             if k == "tuple":
                 i = self.const_int(n.slice)
@@ -2081,6 +2176,8 @@ class Compiler:
                 return f"std::get<{i}>({c})"
             if k == "str":
                 return f"s_at({c}, {self.g(n.slice)})"
+            if k == "bytes":
+                return f"s_ord_at({c}, {self.g(n.slice)})"
             if k in ("list", "deque", "dict"):
                 return f"(({self.ct(tv)}){c}[{self.g(n.slice)}])" if kind(tv) == "bool" else f"{c}[{self.g(n.slice)}]"
         if isinstance(n, ast.List):
@@ -2140,6 +2237,8 @@ class Compiler:
         if isinstance(op, ast.Add):
             if ka == "str":
                 return f"s_add({a}, {b})"
+            if ka == "bytes":
+                return f"Bytes(s_add({a}, {b}))"
             if ka == "list":
                 return f"l_add({a}, {b})"
             if ka == "tuple":
@@ -2147,6 +2246,8 @@ class Compiler:
         if isinstance(op, ast.Mult):
             if ka == "str" or kb == "str":
                 return f"s_mul({a}, {b})" if ka == "str" else f"s_mul({b}, {a})"
+            if ka == "bytes" or kb == "bytes":
+                return f"Bytes(s_mul({a}, {b}))" if ka == "bytes" else f"Bytes(s_mul({b}, {a}))"
             if ka == "list" or kb == "list":
                 lst, cnt = (n.left, b) if ka == "list" else (n.right, a)
                 if isinstance(lst, ast.List) and len(lst.elts) == 1:
@@ -2254,6 +2355,10 @@ class Compiler:
             raise FlintError(l, "is / is not are not in Flint v0", "compare with == or check a length")
         ops = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
         kl, kr = kind(self.t(l)), kind(self.t(r))
+        if {kl, kr} == {"bytes", "str"}:
+            if isinstance(op, (ast.Eq, ast.NotEq)):  # never equal in Python
+                return f"((void)({a}), (void)({b}), {'false' if isinstance(op, ast.Eq) else 'true'})"
+            raise FlintError(l, "comparing bytes with str is a TypeError in Python")
         if {kl, kr} == {"int", "float"} and type(op) in ops:
             want = {ast.Eq: "== 0", ast.NotEq: "!= 0", ast.Lt: "== -1", ast.LtE: "<= 0", ast.Gt: "== 1",
                     ast.GtE: ">= 0"}[type(op)]
@@ -2481,13 +2586,13 @@ class Compiler:
             if not args:
                 return "(i64)0"
             k = kind(self.t(args[0]))
-            if k == "str":
+            if k in ("str", "bytes"):
                 return f"parse_int({G(0)}, {G(1)})" if len(args) > 1 else f"parse_int({G(0)})"
             return f"f2i({G(0)})"
         if c == "float":
             if not args:
                 return "0.0"
-            return f"parse_float({G(0)})" if kind(self.t(args[0])) == "str" else f"(double)({G(0)})"
+            return f"parse_float({G(0)})" if kind(self.t(args[0])) in ("str", "bytes") else f"(double)({G(0)})"
         if c == "str":
             return f"to_str({G(0)})" if args else cstr("")
         if c == "repr":
@@ -2515,8 +2620,10 @@ class Compiler:
             else:
                 fc = self.canonical(fn)
                 ek = kind(el)
+                ek = "str" if ek == "bytes" else ek
                 conv = {("int", "str"): "parse_int(_a)", ("float", "str"): "parse_float(_a)",
-                        ("str", None): "to_str(_a)"}.get((fc, ek if fc != "str" else None), f"({self.ct(rt)})(_a)")
+                        ("str", None): "to_str(_a)", ("int", "float"): "f2i(_a)"}.get(
+                    (fc, ek if fc != "str" else None), f"({self.ct(rt)})(_a)")
                 f = f"[&](const {self.ct(el)}& _a) {{ return {conv}; }}"
             src = self.fresh("_m")
             lines = []
@@ -2535,6 +2642,16 @@ class Compiler:
             return "read_all()"
         if c == "sys.stdin.readlines":
             return "read_lines()"
+        if c == "sys.stdin.buffer.read":
+            return "read_all_b()"
+        if c == "sys.stdin.buffer.readline":
+            return "read_line_b()"
+        if c == "sys.stdin.buffer.readlines":
+            return "read_lines_b()"
+        if c == "sys.stdout.buffer.write":
+            return f"out_write({G(0)})"
+        if c == "sys.stdout.buffer.flush":
+            return "flush_out()"
         if c == "sys.stdout.write":
             return f"out_write({G(0)})"
         if c == "sys.stderr.write":
@@ -2638,6 +2755,24 @@ class Compiler:
             if m == "pop" and args:
                 return f"{recv}.pop({a})"
             return f"{recv}.{m}({a})"
+        if k == "bytes":
+            if m in ("split", "rsplit"):
+                nosep = not args or (isinstance(args[0], ast.Constant) and args[0].value is None)
+                limit = f", {G(1)}" if len(args) > 1 else ""
+                if nosep:
+                    return f"b_{'split_ws' if m == 'split' else 'rsplit_ws'}({recv}{limit})"
+                return f"b_{m}({recv}, {G(0)}{limit})"
+            if m in ("splitlines", "partition", "rpartition", "isspace", "decode") or \
+                    (m in ("strip", "lstrip", "rstrip") and not args):
+                return f"b_{m}({recv}{', ' + a if a and m != 'decode' else ''})"
+            if m == "join":
+                src = args[0]
+                lst = self.g_aslist(src) if self.itk.get(id(src), ("",))[0] != "value" or kind(self.t(src)) != "list" else G(0)
+                return f"b_join({recv}, {lst})"
+            code = self.g_method(n, "str", m, recv, args, kw)
+            return f"Bytes({code})" if kind(self.t(n)) == "bytes" else code
+        if k == "str" and m == "encode":
+            return f"Bytes({recv})"
         if k == "str":
             if m in ("split", "rsplit"):
                 nosep = not args or (isinstance(args[0], ast.Constant) and args[0].value is None)
@@ -2679,8 +2814,16 @@ class Compiler:
             return f"{recv}.{m}({a})"
         if k == "file":
             return f"{recv}.{m}({a})"
+        if k == "fileb":
+            if m == "readlines":
+                return f"as_bytes({recv}.readlines())"
+            return f"Bytes({recv}.{m}())" if m in ("read", "readline") else f"{recv}.{m}({a})"
         if k == "stdin":
             return {"read": "read_all()", "readline": "read_line_nl()", "readlines": "read_lines()"}[m]
+        if k == "stdinb":
+            return {"read": "read_all_b()", "readline": "read_line_b()", "readlines": "read_lines_b()"}[m]
+        if k == "stdoutb":
+            return "flush_out()" if m == "flush" else f"out_write({a})"
         if k == "stdout":
             return "flush_out()" if m == "flush" else f"out_write({a})"
         if k == "stderr":

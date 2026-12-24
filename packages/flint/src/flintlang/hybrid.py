@@ -39,6 +39,8 @@ def type_sig(v):
         return "float"
     if isinstance(v, str):
         return "str" if v.isascii() else None
+    if type(v) is bytes:
+        return "bytes"
     if isinstance(v, (list, set)) and type(v) in (list, set):
         if not v:
             return None

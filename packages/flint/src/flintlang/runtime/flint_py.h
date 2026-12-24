@@ -48,6 +48,7 @@ inline Py to_py(double x) { return Py(PyFloat_FromDouble(x)); }
 inline Py to_py(bool x) { return Py(PyBool_FromLong(x)); }
 inline Py to_py(B8 x) { return to_py((bool)x); }
 inline Py to_py(Str s) { return Py(PyUnicode_DecodeUTF8(s.p, (Py_ssize_t)s.n, "surrogateescape")); }
+inline Py to_py(Bytes s) { return Py(PyBytes_FromStringAndSize(s.p, (Py_ssize_t)s.n)); }
 template <class T> Py to_py(const List<T>& l) {
   Py r(PyList_New((Py_ssize_t)l.v->size()));
   for (size_t i = 0; i < l.v->size(); i++) {
@@ -171,6 +172,11 @@ inline bool from_py(PyObject* o, Str& out) {
   Py_ssize_t n;
   const char* c = PyUnicode_AsUTF8AndSize(o, &n);
   out = Str(c, (i64)n);  // a view: the caller keeps the Python string alive for the call
+  return true;
+}
+inline bool from_py(PyObject* o, Bytes& out) {
+  if (!PyBytes_Check(o)) return false;
+  out = Bytes(PyBytes_AS_STRING(o), (i64)PyBytes_GET_SIZE(o));  // a view, like str
   return true;
 }
 inline bool from_py(PyObject* o, Py& out) { out = Py::borrow(o); return true; }
