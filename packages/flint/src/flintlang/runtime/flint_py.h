@@ -184,8 +184,32 @@ template <class T> bool from_py(PyObject* o, List<T>& out) {
   }
   return true;
 }
+// Sets cross the boundary with their hash table copied slot for slot, so iteration order stays
+// Python's on both sides. That needs Flint's hash to equal CPython's for every element (ints,
+// floats, tuples of them); a str set is rebuilt instead (its order is per-process random in CPython).
 template <class T> bool from_py(PyObject* o, Set<T>& out) {
   if (!PySet_Check(o) && !PyFrozenSet_Check(o)) return false;
+#ifndef Py_GIL_DISABLED
+  PySetObject* so = (PySetObject*)o;
+  auto& im = *out.s;
+  im.table = Vec<typename SetImpl<T>::E>((size_t)so->mask + 1);
+  im.mask = (size_t)so->mask;
+  bool exact = true;
+  for (Py_ssize_t i = 0; i <= so->mask && exact; i++) {
+    setentry& e = so->table[i];
+    if (!e.key) continue;
+    auto& d = im.table[(size_t)i];
+    if (e.hash == -1) { d.st = 2; d.hash = -1; continue; }
+    if (!from_py(e.key, d.key)) return false;
+    d.hash = e.hash;
+    d.st = 1;
+    exact = py_hash(d.key) == e.hash;
+  }
+  if (exact) { im.fill = so->fill; im.used = so->used; im.finger = so->finger; return true; }
+  im = SetImpl<T>();
+#else
+  if (!std::is_same_v<T, Str>) return false;  // the table cannot be read safely; run the call in CPython
+#endif
   Py it(PyObject_GetIter(o));
   PyObject* x;
   while ((x = PyIter_Next(it.o))) { Py hold(x); T v; if (!from_py(x, v)) return false; out.add(v); }
@@ -209,9 +233,45 @@ template <class... Ts> bool from_py(PyObject* o, std::tuple<Ts...>& out) {
   std::apply([&](auto&... x) { ((ok = ok && from_py(PyTuple_GET_ITEM(o, i++), x)), ...); }, out);
   return ok;
 }
+inline PyObject* py_set_dummy() {  // CPython's marker for a deleted slot, found by deleting from a set
+  static PyObject* dummy = [] {
+    Py s(PySet_New(nullptr)), one(PyLong_FromLong(1));
+    PySet_Add(s.o, one.o);
+    PySet_Discard(s.o, one.o);
+    PySetObject* so = (PySetObject*)s.o;
+    for (Py_ssize_t i = 0; i <= so->mask; i++) if (so->table[i].hash == -1 && so->table[i].key) return so->table[i].key;
+    return (PyObject*)nullptr;
+  }();
+  return dummy;
+}
 template <class T> Py to_py(const Set<T>& s) {
   Py r(PySet_New(nullptr));
-  s.m.each([&](const T& k, auto&) { PySet_Add(r.o, to_py(k).o); });
+  auto& im = *s.s;
+  bool exact = true;
+  s.each([&](const T& k) { exact = exact && !std::is_same_v<T, Str> && py_hash(k) == PyObject_Hash(to_py(k).o); });
+#ifndef Py_GIL_DISABLED
+  PyObject* dummy = py_set_dummy();
+  if (exact && dummy) {
+    PySetObject* so = (PySetObject*)r.o;
+    if (im.mask + 1 > PySet_MINSIZE) {
+      so->table = (setentry*)PyMem_Calloc(im.mask + 1, sizeof(setentry));
+      if (!so->table) { so->table = so->smalltable; py_fail(); }
+    }
+    so->mask = (Py_ssize_t)im.mask;
+    for (size_t i = 0; i <= im.mask; i++) {
+      auto& e = im.table[i];
+      if (e.st == 1) { Py k = to_py(e.key); so->table[i].key = k.o; k.o = nullptr; so->table[i].hash = e.hash; }
+      else if (e.st == 2) { so->table[i].key = dummy; so->table[i].hash = -1; }
+    }
+    so->fill = im.fill;
+    so->used = im.used;
+    so->finger = im.finger;
+    return r;
+  }
+#else
+  if (exact) die("FlintFallback", "a set would come back to Python in a different order");
+#endif
+  s.each([&](const T& k) { PySet_Add(r.o, to_py(k).o); });
   return r;
 }
 

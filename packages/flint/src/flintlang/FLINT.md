@@ -9,7 +9,7 @@ native code. Do not micro-optimise: no `bytearray` tricks, no slice-assignment s
 ## Rules that differ from Python
 - Every variable, list element and dict value has one type, inferred from use. `x = 0` then
   `x = "a"` is an error; `x = 0` then `x += 0.5` makes `x` a float.
-- `int` is 64-bit (wraps on overflow). `str` is a byte string (ASCII semantics for `lower`, `isalpha`, ...).
+- `int` is 64-bit (wraps on overflow). Sets iterate in the same order as CPython's. `str` is a byte string (ASCII semantics for `lower`, `isalpha`, ...).
 - An empty `[]`, `{}` or `set()` gets its type from later use; annotate if it is never filled: `xs: list[int] = []`.
 - Functions are top-level `def`s. Parameter types are inferred from the calls.
 
@@ -30,7 +30,8 @@ native code. Do not micro-optimise: no `bytearray` tricks, no slice-assignment s
   startswith endswith removeprefix removesuffix find rfind index rindex count partition rpartition
   ljust rjust center zfill expandtabs splitlines isalpha isdigit isalnum isspace islower isupper
   istitle isnumeric isdecimal isascii isidentifier isprintable`; dict `get(k, default) items keys
-  values setdefault pop update most_common`; set `add discard remove update`; deque `append
+  values setdefault pop update most_common`; set `add discard remove pop update union intersection difference symmetric_difference issubset
+  issuperset isdisjoint` and their `_update` forms, operators `| & - ^` (and `|=` ...) and `< <= > >=`; deque `append
   appendleft popleft pop`.
 - Modules: `sys` (`sys.argv`, `sys.stdin.read()`, `sys.stdin.readline()`, `for line in sys.stdin`,
   `sys.stdout.write`, `sys.exit`), `math`, `heapq`, `bisect`, `collections`, `string`.

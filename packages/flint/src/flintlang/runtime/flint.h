@@ -468,19 +468,297 @@ template <class K, class V> struct Dict {
   void update_into(const Dict& r) const { each([&](const K& k, auto& v) { r.d->ref(k) = v; }); }
 };
 
-template <class T> struct Set {
-  Dict<T, bool> m;
-  Set() = default;
-  Set(std::initializer_list<T> xs) { for (auto& x : xs) m[x] = true; }
-  i64 size() const { return m.size(); }
-  void add(const T& x) const { m[x] = true; }
-  bool has(const T& x) const { return m.has(x); }
-  void discard(const T& x) const { m.d->erase(x); }
-  void remove(const T& x) const { m.erase(x); }
-  void update(const List<T>& xs) const { for (auto& x : *xs.v) m[x] = true; }
-  void clear() const { m.clear(); }
-  List<T> keys() const { return m.keys(); }
+// ---------- set: CPython's own hash table (Objects/setobject.c), so iteration order is Python's
+
+// CPython's hash values for the types whose hash is deterministic. str hashes are randomized per
+// process in CPython, so any order is one Python could print; Flint uses its own string hash.
+inline i64 py_hash(i64 x) {
+  const i64 M = ((i64)1 << 61) - 1;
+  if (x > -M && x < M) return x == -1 ? -2 : x;
+  uint64_t a = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+  i64 h = (i64)(a % (uint64_t)M);
+  if (x < 0) h = -h;
+  return h == -1 ? -2 : h;
+}
+inline i64 py_hash(bool b) { return b; }
+inline i64 py_hash(B8 b) { return b.x; }
+inline i64 py_hash(double v) {  // _Py_HashDouble
+  const uint64_t M = ((uint64_t)1 << 61) - 1;
+  if (!std::isfinite(v)) return std::isinf(v) ? (v > 0 ? 314159 : -314159) : 0;
+  int e;
+  double m = std::frexp(v, &e);
+  int sign = 1;
+  if (m < 0) { sign = -1; m = -m; }
+  uint64_t x = 0;
+  while (m) {
+    x = ((x << 28) & M) | x >> (61 - 28);
+    m *= 268435456.0;
+    e -= 28;
+    uint64_t y = (uint64_t)m;
+    m -= (double)y;
+    x += y;
+    if (x >= M) x -= M;
+  }
+  e = e >= 0 ? e % 61 : 61 - 1 - ((-1 - e) % 61);
+  x = ((x << e) & M) | x >> (61 - e);
+  x = x * (uint64_t)(i64)sign;
+  if (x == (uint64_t)-1) x = (uint64_t)-2;
+  return (i64)x;
+}
+inline i64 py_hash(Str s) { i64 h = (i64)fhash(s); return h == -1 ? -2 : h; }
+template <class... Ts> i64 py_hash(const std::tuple<Ts...>& t) {  // tuplehash (xxHash-based, 3.8+)
+  uint64_t acc = 2870177450012600261ULL;
+  std::apply([&](const auto&... x) {
+    ((acc += (uint64_t)py_hash(x) * 14029467366897019727ULL, acc = (acc << 31) | (acc >> 33),
+      acc *= 11400714785074694791ULL), ...);
+  }, t);
+  acc += (uint64_t)sizeof...(Ts) ^ (2870177450012600261ULL ^ 3527539UL);
+  return acc == (uint64_t)-1 ? 1546275796 : (i64)acc;
+}
+
+template <class T> struct SetImpl {
+  struct E { i64 hash = 0; T key{}; uint8_t st = 0; };  // st: 0 unused, 1 active, 2 dummy (hash -1)
+  static constexpr size_t LP = 9;                         // LINEAR_PROBES
+  Vec<E> table;
+  size_t mask = 7;
+  i64 fill = 0, used = 0, finger = 0;
+  SetImpl() : table(8) {}
+  i64 lookup(const T& k, i64 h) const {
+    size_t m = mask, i = (size_t)h & m;
+    uint64_t perturb = (uint64_t)h;
+    while (true) {
+      size_t probes = i + LP <= m ? LP : 0;
+      const E* e = &table[i];
+      for (size_t j = 0; j <= probes; j++, e++) {
+        if (e->st == 0) return -1;
+        if (e->hash == h && e->st == 1 && e->key == k) return e - table.data();
+      }
+      perturb >>= 5;
+      i = (i * 5 + 1 + perturb) & m;
+    }
+  }
+  static void insert_clean(Vec<E>& tab, size_t m, const T& k, i64 h) {
+    uint64_t perturb = (uint64_t)h;
+    size_t i = (size_t)h & m;
+    while (true) {
+      E* e = &tab[i];
+      if (e->st == 0) { e->key = k; e->hash = h; e->st = 1; return; }
+      if (i + LP <= m)
+        for (size_t j = 0; j < LP; j++) { e++; if (e->st == 0) { e->key = k; e->hash = h; e->st = 1; return; } }
+      perturb >>= 5;
+      i = (i * 5 + 1 + perturb) & m;
+    }
+  }
+  void resize(i64 minused) {
+    size_t ns = 8;
+    while (ns <= (size_t)minused) ns <<= 1;
+    Vec<E> old(ns);
+    old.swap(table);
+    mask = ns - 1;
+    fill = used;
+    for (auto& e : old) if (e.st == 1) insert_clean(table, mask, e.key, e.hash);
+  }
+  bool add(const T& k, i64 h) {
+    size_t m = mask, i = (size_t)h & m;
+    uint64_t perturb = (uint64_t)h;
+    E* freeslot = nullptr;
+    E* e;
+    while (true) {
+      size_t probes = i + LP <= m ? LP : 0;
+      e = &table[i];
+      for (size_t j = 0; j <= probes; j++, e++) {
+        if (e->st == 0) goto found;
+        if (e->hash == h && e->st == 1) { if (e->key == k) return false; }
+        else if (e->st == 2) freeslot = e;  // the last dummy on the probe path (CPython 3.10+)
+      }
+      perturb >>= 5;
+      i = (i * 5 + 1 + perturb) & m;
+    }
+  found:
+    if (freeslot) { freeslot->key = k; freeslot->hash = h; freeslot->st = 1; used++; return true; }
+    e->key = k; e->hash = h; e->st = 1;
+    fill++; used++;
+    if ((size_t)fill * 5 < m * 3) return true;
+    resize(used > 50000 ? used * 2 : used * 4);
+    return true;
+  }
+  bool discard(const T& k, i64 h) {
+    i64 i = lookup(k, h);
+    if (i < 0) return false;
+    E& e = table[(size_t)i];
+    e.st = 2; e.hash = -1; e.key = T{};
+    used--;
+    return true;
+  }
+  void merge(const SetImpl& o) {  // set_merge
+    if (&o == this || o.used == 0) return;
+    if ((fill + o.used) * 5 >= (i64)mask * 3) resize((used + o.used) * 2);
+    if (fill == 0 && mask == o.mask && o.fill == o.used) {
+      for (size_t i = 0; i <= o.mask; i++) if (o.table[i].st == 1) table[i] = o.table[i];
+      fill = o.fill; used = o.used;
+      return;
+    }
+    if (fill == 0) {
+      fill = used = o.used;
+      for (auto& e : o.table) if (e.st == 1) insert_clean(table, mask, e.key, e.hash);
+      return;
+    }
+    for (auto& e : o.table) if (e.st == 1) add(e.key, e.hash);
+  }
+  void clear() { table = Vec<E>(8); mask = 7; fill = used = 0; }
+  void swap_body(SetImpl& o) { table.swap(o.table); std::swap(mask, o.mask); std::swap(fill, o.fill); std::swap(used, o.used); }
 };
+
+template <class T> struct Set {
+  Rc<SetImpl<T>> s;
+  Set() : s(Rc<SetImpl<T>>::make()) {}
+  Set(std::initializer_list<T> xs) : s(Rc<SetImpl<T>>::make()) { for (auto& x : xs) add(x); }
+  i64 size() const { return s->used; }
+  void add(const T& x) const { s->add(x, py_hash(x)); }
+  bool has(const T& x) const { return s->lookup(x, py_hash(x)) >= 0; }
+  bool discard_(const T& x) const { return s->discard(x, py_hash(x)); }
+  void discard(const T& x) const { discard_(x); }
+  void remove(const T& x) const { if (!discard_(x)) die("KeyError", "key not found in set"); }
+  void clear() const { s->clear(); }
+  T pop() const {
+    auto& im = *s;
+    if (im.used == 0) die("KeyError", "pop from an empty set");
+    size_t i = (size_t)im.finger & im.mask;
+    while (im.table[i].st != 1) { i++; if (i > im.mask) i = 0; }
+    T x = im.table[i].key;
+    im.table[i].st = 2; im.table[i].hash = -1; im.table[i].key = T{};
+    im.used--;
+    im.finger = (i64)i + 1;
+    return x;
+  }
+  template <class F> void each(F f) const { for (auto& e : s->table) if (e.st == 1) f(e.key); }
+  List<T> keys() const { List<T> r; r.v->reserve((size_t)s->used); each([&](const T& k) { r.v->push_back(k); }); return r; }
+  Set copy() const { Set r; r.s->merge(*s); return r; }
+  // set_update_internal: a set merges, a dict pre-sizes, anything else adds one by one.
+  void update(const Set& o) const { s->merge(*o.s); }
+  void update(const List<T>& xs) const { for (auto& x : *xs.v) add(x); }
+  template <class V> void update(const Dict<T, V>& d) const {
+    if ((s->fill + d.size()) * 5 >= (i64)s->mask * 3) s->resize((s->used + d.size()) * 2);
+    d.each([&](const T& k, auto&) { add(k); });
+  }
+  void update(Str str) const;
+};
+template <class T> bool operator==(const Set<T>& a, const Set<T>& b) {
+  if (a.size() != b.size()) return false;
+  bool ok = true;
+  a.each([&](const T& k) { ok = ok && b.has(k); });
+  return ok;
+}
+template <class T> bool operator!=(const Set<T>& a, const Set<T>& b) { return !(a == b); }
+template <class T> bool set_le(const Set<T>& a, const Set<T>& b) {  // a.issubset(b)
+  if (a.size() > b.size()) return false;
+  bool ok = true;
+  a.each([&](const T& k) { ok = ok && b.has(k); });
+  return ok;
+}
+template <class T> bool operator<=(const Set<T>& a, const Set<T>& b) { return set_le(a, b); }
+template <class T> bool operator>=(const Set<T>& a, const Set<T>& b) { return set_le(b, a); }
+template <class T> bool operator<(const Set<T>& a, const Set<T>& b) { return a.size() < b.size() && set_le(a, b); }
+template <class T> bool operator>(const Set<T>& a, const Set<T>& b) { return b.size() < a.size() && set_le(b, a); }
+// A set display of three or more constants is a frozenset constant merged into a new set. The
+// compiler builds that frozenset twice: from the elements, then (merging constants) from its own order.
+template <class T> Set<T> set_const(std::initializer_list<T> xs) {
+  Set<T> f1(xs), f2;
+  f1.each([&](const T& k) { f2.add(k); });
+  Set<T> r;
+  r.update(f2);
+  return r;
+}
+template <class T> Set<T> set_from(const Set<T>& o) { return o.copy(); }
+template <class T> Set<T> set_from(const List<T>& l) { Set<T> s; s.update(l); return s; }
+template <class K, class V> Set<K> set_from(const Dict<K, V>& d) { Set<K> s; s.update(d); return s; }
+
+// The set algebra, step for step as CPython does it (the order of the result is observable).
+template <class T, class B> void s_union_one(const Set<T>& x, const Set<T>& a, const B& b) {
+  if constexpr (std::is_same_v<B, Set<T>>) { if (b.s.b == a.s.b) return; }  // a | a is a copy of a
+  x.update(b);
+}
+template <class T, class... R> Set<T> s_union(const Set<T>& a, const R&... r) {
+  Set<T> x = a.copy();
+  (s_union_one(x, a, r), ...);
+  return x;
+}
+template <class T> Set<T> s_inter2(const Set<T>& a, const Set<T>& b) {
+  if (a.s.b == b.s.b) return a.copy();
+  Set<T> r;
+  const Set<T>* so = &a; const Set<T>* other = &b;
+  if (b.size() > a.size()) std::swap(so, other);
+  other->each([&](const T& k) { if (so->has(k)) r.add(k); });
+  return r;
+}
+template <class T> Set<T> s_inter2(const Set<T>& a, const List<T>& b) {
+  Set<T> r;
+  for (auto& x : *b.v) if (a.has(x)) { r.add(x); if (r.size() >= a.size()) break; }
+  return r;
+}
+template <class T, class V> Set<T> s_inter2(const Set<T>& a, const Dict<T, V>& b) { return s_inter2(a, b.keys()); }
+template <class T> Set<T> s_inter(const Set<T>& a) { return a.copy(); }
+template <class T, class... R> Set<T> s_inter(const Set<T>& a, const R&... r) {
+  Set<T> x = a;
+  ((x = s_inter2(x, r)), ...);
+  return x;
+}
+template <class T, class... R> void s_inter_update(const Set<T>& a, const R&... r) {
+  Set<T> t = s_inter(a, r...);
+  if (t.s.b != a.s.b) a.s->swap_body(*t.s);
+}
+template <class T> void s_diff_update1(const Set<T>& a, const Set<T>& b) {
+  if (a.s.b == b.s.b) { a.clear(); return; }
+  b.each([&](const T& k) { a.discard_(k); });
+}
+template <class T> void s_diff_update1(const Set<T>& a, const List<T>& b) { for (auto& x : *b.v) a.discard_(x); }
+template <class T, class V> void s_diff_update1(const Set<T>& a, const Dict<T, V>& b) { s_diff_update1(a, b.keys()); }
+template <class T> void s_diff_shrink(const Set<T>& a) {
+  auto& im = *a.s;
+  if ((size_t)(im.fill - im.used) <= im.mask / 4) return;
+  im.resize(im.used > 50000 ? im.used * 2 : im.used * 4);
+}
+template <class T, class... R> void s_diff_update(const Set<T>& a, const R&... r) { ((s_diff_update1(a, r), s_diff_shrink(a)), ...); }
+template <class T, class B> Set<T> s_copy_and_diff(const Set<T>& a, const B& b) { Set<T> r = a.copy(); s_diff_update(r, b); return r; }
+template <class T, class B> Set<T> s_diff2(const Set<T>& a, const B& b, i64 other_size, bool lookup) {
+  if (!lookup || (a.size() >> 2) > other_size) return s_copy_and_diff(a, b);
+  Set<T> r;
+  a.each([&](const T& k) { if (!contains(b, k)) r.add(k); });
+  return r;
+}
+template <class T> Set<T> s_diff1(const Set<T>& a, const Set<T>& b) { return s_diff2(a, b, b.size(), true); }
+template <class T, class V> Set<T> s_diff1(const Set<T>& a, const Dict<T, V>& b) { return s_diff2(a, b, b.size(), true); }
+template <class T> Set<T> s_diff1(const Set<T>& a, const List<T>& b) { return s_copy_and_diff(a, b); }
+template <class T> Set<T> s_diff(const Set<T>& a) { return a.copy(); }
+template <class T, class B, class... R> Set<T> s_diff(const Set<T>& a, const B& b, const R&... r) {
+  Set<T> x = s_diff1(a, b);
+  (s_diff_update(x, r), ...);
+  return x;
+}
+template <class T> void s_symdiff_update(const Set<T>& a, const Set<T>& b) {
+  if (a.s.b == b.s.b) { a.clear(); return; }
+  b.each([&](const T& k) { if (!a.discard_(k)) a.add(k); });
+}
+template <class T> void s_symdiff_update(const Set<T>& a, const List<T>& b) { s_symdiff_update(a, set_from(b)); }
+template <class T, class V> void s_symdiff_update(const Set<T>& a, const Dict<T, V>& b) {
+  b.each([&](const T& k, auto&) { if (!a.discard_(k)) a.add(k); });
+}
+template <class T, class B> Set<T> s_symdiff(const Set<T>& a, const B& b) { Set<T> r; r.update(b); s_symdiff_update(r, a); return r; }
+template <class T> bool s_issubset(const Set<T>& a, const Set<T>& b) { return set_le(a, b); }
+template <class T> bool s_issubset(const Set<T>& a, const List<T>& b) { return set_le(a, set_from(b)); }
+template <class T, class V> bool s_issubset(const Set<T>& a, const Dict<T, V>& b) { return set_le(a, set_from(b)); }
+template <class T> bool s_issuperset(const Set<T>& a, const Set<T>& b) { return set_le(b, a); }
+template <class T> bool s_issuperset(const Set<T>& a, const List<T>& b) { for (auto& x : *b.v) if (!a.has(x)) return false; return true; }
+template <class T, class V> bool s_issuperset(const Set<T>& a, const Dict<T, V>& b) { return s_issuperset(a, b.keys()); }
+template <class T> bool s_isdisjoint(const Set<T>& a, const Set<T>& b) {
+  const Set<T>* x = &a; const Set<T>* y = &b;
+  if (x->size() > y->size()) std::swap(x, y);
+  bool ok = true;
+  x->each([&](const T& k) { ok = ok && !y->has(k); });
+  return ok;
+}
+template <class T> bool s_isdisjoint(const Set<T>& a, const List<T>& b) { for (auto& x : *b.v) if (a.has(x)) return false; return true; }
+template <class T, class V> bool s_isdisjoint(const Set<T>& a, const Dict<T, V>& b) { return s_isdisjoint(a, b.keys()); }
 
 template <class T> struct Deque {
   struct Impl { Vec<Store<T>> v; size_t head = 0; };
@@ -717,7 +995,7 @@ template <class T> void put(std::string& o, const Set<T>& s) {
   if (!s.size()) { o += "set()"; return; }
   o += '{';
   bool first = true;
-  s.m.each([&](const T& k, auto&) { if (!first) o += ", "; first = false; putr(o, k); });
+  s.each([&](const T& k) { if (!first) o += ", "; first = false; putr(o, k); });
   o += '}';
 }
 template <class T> void put(std::string& o, const Deque<T>& q) {
@@ -1403,8 +1681,8 @@ template <class T> T h_pushpop(const List<T>& h, const T& x) { h_push(h, x); ret
 
 template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; for (auto& x : *l.v) d[x] += 1; return d; }
 inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
-template <class T> Set<T> set_from(const List<T>& l) { Set<T> s; for (auto& x : *l.v) s.add(x); return s; }
-inline Set<Str> set_from(Str s) { Set<Str> r; for (i64 i = 0; i < s.n; i++) r.add(ch1((unsigned char)s.p[i])); return r; }
+template <> inline void Set<Str>::update(Str str) const { for (i64 i = 0; i < str.n; i++) add(ch1((unsigned char)str.p[i])); }
+inline Set<Str> set_from(Str s) { Set<Str> r; r.update(s); return r; }
 
 inline List<Str> g_argv;
 inline void set_argv(int argc, char** argv) { for (int i = 0; i < argc; i++) g_argv.append(Str(argv[i], (i64)strlen(argv[i]))); }

@@ -91,3 +91,47 @@ def test_missing_headers_is_loud(tmp_path, capsys, monkeypatch):
     """)
     assert m.total3([1, 2]) == 3
     assert "no Python.h" in capsys.readouterr().err
+
+
+def test_sets_keep_python_order_across_the_boundary(tmp_path):
+    src = """
+        from flintlang import jit
+
+        @jit
+        def walk(s: set[int], extra: list[int]) -> list[int]:
+            out = []
+            for x in s:
+                out.append(x)
+            t = set()
+            for x in extra:
+                t.add(x)
+            for x in s:
+                t.add(x * 3)
+            for x in t:
+                out.append(x)
+            return out
+
+        @jit
+        def grow(s: set[int], n: int) -> set[int]:
+            r = s | {n}
+            for i in range(n):
+                r.add(i * 1000003)
+            r.discard(0)
+            return r
+    """
+    m = load(tmp_path, src)
+    s = set()
+    for i in range(200):
+        s.add(i * 7919 % 1009 - 300)
+    for i in range(0, 200, 3):
+        s.discard(i * 7919 % 1009 - 300)  # leaves deleted slots the native copy must keep
+    extra = [(i * 37) % 64 * 2**40 for i in range(50)]
+    want_walk = m.walk.__wrapped__(s, extra)
+    want_grow = list(m.grow.__wrapped__(s, 40))
+    got_grow = m.grow(s, 40)
+    assert m.walk(s, extra) == want_walk
+    assert list(got_grow) == want_grow
+    got_grow.add(123456789)  # the returned set's table must be a valid CPython set
+    assert 123456789 in got_grow and len(got_grow) == len(want_grow) + 1
+    how = {name for (mod, name, sig), v in flintlang.jit_report().items() if v == "native"}
+    assert {"walk", "grow"} <= how

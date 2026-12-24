@@ -198,6 +198,36 @@ def check_args(n, name, key):
         raise FlintError(n, f"{name}() of several values with key= is not in Flint v0", f"{name}([a, b], key=...)")
 
 
+# set methods taking iterables, and what they return
+SET_METHODS = {"update": "none", "union": "set", "intersection": "set", "difference": "set",
+               "symmetric_difference": "set", "intersection_update": "none", "difference_update": "none",
+               "symmetric_difference_update": "none", "issubset": "bool", "issuperset": "bool", "isdisjoint": "bool"}
+SET_FN = {"union": "s_union", "intersection": "s_inter", "difference": "s_diff", "symmetric_difference": "s_symdiff",
+          "intersection_update": "s_inter_update", "difference_update": "s_diff_update",
+          "symmetric_difference_update": "s_symdiff_update", "issubset": "s_issubset", "issuperset": "s_issuperset",
+          "isdisjoint": "s_isdisjoint"}
+
+
+def is_const(e):
+    """True if CPython folds `e` to a constant, which makes a display of 3+ of them a frozenset constant."""
+    if isinstance(e, ast.Constant):
+        return True
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd, ast.Invert)):
+        return is_const(e.operand) and not isinstance(e.operand, ast.Tuple)
+    if isinstance(e, ast.Tuple):
+        return all(is_const(x) for x in e.elts)
+    if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+                                                      ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)):
+        if not (is_const(e.left) and is_const(e.right)):
+            return False
+        try:
+            v = eval(compile(ast.Expression(e), "<const>", "eval"), {"__builtins__": {}})
+        except Exception:  # noqa: BLE001 - CPython does not fold an expression that raises
+            return False
+        return type(v) in (int, float)
+    return False
+
+
 class Fn:
     def __init__(self, node):
         self.node = node
@@ -793,9 +823,9 @@ class Compiler:
             return mk("str")
         if isinstance(op, ast.Mult) and {ka, kb} <= {"list", "int"} and ka != kb:
             return a if ka == "list" else b
-        if isinstance(op, (ast.BitOr, ast.BitAnd, ast.Sub)) and ka == kb == "set":
+        if isinstance(op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and ka == kb == "set":
             unify(arg(a, 0), arg(b, 0), n)
-            return a
+            return mk("set", arg(a, 0))
         raise FlintError(n, f"unsupported operation: {show(a)} {type(op).__name__} {show(b)}")
 
     def i_comp(self, n):
@@ -1282,13 +1312,22 @@ class Compiler:
             if m in ("add", "discard", "remove"):
                 unify(el, A(0), n)
                 return mk("none")
-            if m == "update":
-                o = self.i_iter(args[0])
-                if o is not None:
-                    unify(el, o, n)
-                return mk("none")
+            if m in SET_METHODS:
+                if m in ("symmetric_difference", "symmetric_difference_update", "issubset", "issuperset",
+                         "isdisjoint") and len(args) != 1:
+                    raise FlintError(n, f"set.{m}() takes exactly one argument")
+                for a in args:
+                    o = self.i_iter(a)
+                    if o is not None:
+                        unify(el, o, n)
+                r = SET_METHODS[m]
+                return mk("set", el) if r == "set" else mk(r)
             if m == "clear":
                 return mk("none")
+            if m == "pop":
+                return el
+            if m == "copy":
+                return mk("set", el)
         if k == "deque":
             el = arg(recv, 0)
             if m in ("append", "appendleft"):
@@ -1433,6 +1472,7 @@ class Compiler:
                 out.append("  } catch (FlintRaise& e) {")
                 out.append('    g_out.clear();')
                 out.append('    if (std::string(e.kind) == "FlintOverflow") return fallback("an int outgrew 64 bits");')
+                out.append('    if (std::string(e.kind) == "FlintFallback") return fallback(e.msg.c_str());')
                 out.append("    PyErr_SetString(py_exc(e.kind), e.msg.c_str()); return nullptr;")
                 out.append("  } catch (PyFail&) { g_out.clear(); return nullptr; }")
                 out.append("}")
@@ -1595,8 +1635,10 @@ class Compiler:
             body = f"{lhs} = s_add({lhs}, {v});"
         elif tk == "list" and isinstance(op, ast.Add):
             body = f"{lhs}.extend({self.g_aslist(s.value)});"
-        elif tk == "set" and isinstance(op, ast.BitOr):
-            body = f"{lhs}.update({v}.keys());"
+        elif tk == "set" and type(op) in (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor):
+            fn = {ast.BitOr: "s_union_update", ast.BitAnd: "s_inter_update", ast.Sub: "s_diff_update",
+                  ast.BitXor: "s_symdiff_update"}[type(op)]
+            body = f"{lhs}.update({v});" if fn == "s_union_update" else f"{fn}({lhs}, {v});"
         elif tk == "int" and type(op) in (ast.Add, ast.Sub, ast.Mult):
             ck = {ast.Add: "ck_add", ast.Sub: "ck_sub", ast.Mult: "ck_mul"}[type(op)]
             body = f"{lhs} = {ck}({lhs}, (i64)({v}));"
@@ -1738,8 +1780,17 @@ class Compiler:
         elif k == "str":
             out.append(f"{ind}for (i64 {i} = 0; {i} < {tmp}.n; {i}++) {{")
             body(out, d + 1, f"ch1((unsigned char){tmp}.p[{i}])", mk("str"))
-        elif k in ("dict", "set"):
-            m = f"{tmp}.d" if k == "dict" else f"{tmp}.m.d"
+        elif k == "set":
+            # Python's order (the hash table's), and its error if the set changes size while looping
+            n0 = self.fresh("_n")
+            out.append(f"{ind}i64 {n0} = {tmp}.s->used;")
+            out.append(f"{ind}for (size_t {i} = 0;; {i}++) {{")
+            out.append(f'{ind}  if ({tmp}.s->used != {n0}) die("RuntimeError", "Set changed size during iteration");')
+            out.append(f"{ind}  while ({i} <= {tmp}.s->mask && {tmp}.s->table[{i}].st != 1) {i}++;")
+            out.append(f"{ind}  if ({i} > {tmp}.s->mask) break;")
+            body(out, d + 1, f"{tmp}.s->table[{i}].key", arg(t, 0))
+        elif k == "dict":
+            m = f"{tmp}.d"
             out.append(f"{ind}for (size_t {i} = 0; {i} < {m}->keys.size(); {i}++) {{")
             out.append(f"{ind}  if ({m}->dead[{i}]) continue;")
             body(out, d + 1, f"{m}->keys[{i}]", arg(t, 0))
@@ -1781,6 +1832,12 @@ class Compiler:
         if k == "str" or k == "stdin":
             return mk("str")
         return arg(t, 0)
+
+    def g_setarg(self, a):
+        """C++ for an iterable given to a set operation: sets, dicts and lists as they are, the rest as a List."""
+        if self.itk.get(id(a), ("",))[0] == "value" and kind(self.t(a)) in ("set", "list", "dict"):
+            return self.g(a)
+        return self.g_aslist(a)
 
     def g_aslist(self, it):
         """C++ expression for `it` materialised as a List."""
@@ -1900,6 +1957,9 @@ class Compiler:
         if isinstance(n, ast.List):
             return f"{self.ct(tv)}{{{', '.join(self.g(e) for e in n.elts)}}}"
         if isinstance(n, ast.Set):
+            if len(n.elts) > 2 and all(is_const(e) for e in n.elts):
+                el = self.ct(arg(tv, 0))
+                return f"set_const<{el}>({{{', '.join(f'({el})({self.g(e)})' for e in n.elts)}}})"
             return f"{self.ct(tv)}{{{', '.join(self.g(e) for e in n.elts)}}}"
         if isinstance(n, ast.Tuple):
             return f"{self.ct(tv)}({', '.join(self.g(e) for e in n.elts)})"
@@ -1965,7 +2025,8 @@ class Compiler:
                     return f"l_fill<{self.ct(el)}>({cnt}, ({self.ct(el)})({self.g(lst.elts[0])}))"
                 return f"l_mul({self.g(lst)}, {cnt})"
         if ka == "set":
-            raise FlintError(n, "set operators are not in Flint v0 yet", "loop and add")
+            fn = {ast.BitOr: "s_union", ast.BitAnd: "s_inter", ast.Sub: "s_diff", ast.BitXor: "s_symdiff"}[type(op)]
+            return f"{fn}({a}, {b})"
         wide = "double" if "float" in (ka, kb) else "i64"
         d = self.const_int(n.right)
         if wide == "i64" and d is not None and d > 0 and isinstance(op, (ast.FloorDiv, ast.Mod)):
@@ -2199,9 +2260,7 @@ class Compiler:
         if c == "set":
             if not args:
                 return f"{self.ct(tv)}()"
-            if kind(self.t(args[0])) == "str" and self.itk.get(id(args[0]), ("",))[0] == "value":
-                return f"set_from({G(0)})"
-            return f"set_from({self.g_aslist(args[0])})"
+            return f"set_from({self.g_setarg(args[0])})"
         if c == "collections.Counter":
             if not args:
                 return f"{self.ct(tv)}()"
@@ -2426,7 +2485,13 @@ class Compiler:
             if m == "most_common":
                 return f"{recv}.most_common({a})"
             return f"{recv}.{m}({a})"
-        if k in ("set", "deque"):
+        if k == "set":
+            if m in SET_FN:
+                return f"{SET_FN[m]}({recv}{''.join(', ' + self.g_setarg(x) for x in args)})"
+            if m == "update":
+                return "(" + ", ".join(f"{recv}.update({self.g_setarg(x)})" for x in args) + ")" if args else "(void)0"
+            return f"{recv}.{m}({a})"
+        if k == "deque":
             return f"{recv}.{m}({a})"
         if k == "file":
             return f"{recv}.{m}({a})"
