@@ -19,6 +19,7 @@ import inspect
 import io
 import os
 import sys
+import sysconfig
 
 from flintlang import compiler as flintc
 
@@ -200,12 +201,20 @@ class Hybrid:
         mod = ast.Module(body=list(self.imports) + consts + [target] + others, type_ignores=[])
         key = hashlib.sha1((ast.dump(mod) + _RUNTIME_HASH).encode()).hexdigest()[:16]
         modname = f"flx_{key}"
+        so = os.path.join(flintc.CACHE, modname + (sysconfig.get_config_var("EXT_SUFFIX") or ".so"))
+        failed = os.path.join(flintc.CACHE, modname + ".unsupported")
+        if os.path.exists(failed):  # same code, same Flint: it failed last time, so skip straight to Python
+            with open(failed) as f:
+                return self.no(name, sig, f.read())
         try:
-            cpp = flintc.ext_cpp(mod, modname, [name])
-            so = flintc.build_ext(cpp, modname)
+            if not os.path.exists(so):
+                so = flintc.build_ext(flintc.ext_cpp(mod, modname, [name]), modname)
         except flintc.FlintError as e:
-            return self.no(name, sig, f"line {e.line + self.defs[name].lineno - target.lineno}: {e.msg}"
-                           if e.line else e.msg)
+            why = f"line {e.line + self.defs[name].lineno - target.lineno}: {e.msg}" if e.line else e.msg
+            os.makedirs(flintc.CACHE, exist_ok=True)
+            with open(failed, "w") as f:
+                f.write(why)
+            return self.no(name, sig, why)
         except Exception as e:  # noqa: BLE001 - a backend failure must not break the program
             # Unlike an unsupported construct, this is Flint's fault: say so even without FLINT_REPORT.
             warn_once(f"flint: internal error compiling {name}(); it runs in Python (please report it: "
