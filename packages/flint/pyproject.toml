@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flintlang"
+version = "0.1.0"
+description = "Python syntax compiled to native code, with a CPython fallback for everything else"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Aseem Khandekar" }]
+readme = "README.md"
+
+[project.urls]
+Homepage = "https://github.com/okarin1511/flintlang"
+Repository = "https://github.com/okarin1511/flintlang"
+Issues = "https://github.com/okarin1511/flintlang/issues"
+
+[project.scripts]
+flint = "flintlang.compiler:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+flintlang = ["FLINT.md", "runtime/*.h"]

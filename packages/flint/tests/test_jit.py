@@ -1,0 +1,49 @@
+"""@flintlang.jit: native on a fitting call, CPython otherwise, same answers either way."""
+import importlib.util
+import os
+import sys
+import textwrap
+
+import flintlang
+
+
+def load(tmp_path, src):
+    path = tmp_path / "kern.py"
+    path.write_text(textwrap.dedent(src))
+    spec = importlib.util.spec_from_file_location(f"kern_{abs(hash(str(tmp_path)))}", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_native_and_fallback(tmp_path):
+    m = load(tmp_path, """
+        from flintlang import jit
+
+        @jit
+        def total(xs: list[int]) -> int:
+            s = 0
+            for x in xs:
+                s += x * x
+            return s
+    """)
+    assert m.total([1, 2, 3]) == 14
+    assert m.total([2**40, 2**40]) == 2 * 2**80  # outgrows 64 bits: falls back, still exact
+    assert m.total([]) == 0                     # no signature to compile for: plain Python
+    how = {sig: v for (mod, name, sig), v in flintlang.jit_report().items() if name == "total"}
+    assert how[("list[int]",)].startswith("native")
+
+
+def test_mutating_function_stays_python(tmp_path):
+    m = load(tmp_path, """
+        from flintlang import jit
+
+        @jit
+        def fill(xs: list[int]) -> int:
+            for i in range(len(xs)):
+                xs[i] = 0
+            return len(xs)
+    """)
+    xs = [1, 2]
+    assert m.fill(xs) == 2 and xs == [0, 0]

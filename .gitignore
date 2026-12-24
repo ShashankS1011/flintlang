@@ -1,0 +1,10 @@
+.venv/
+*.egg-info/
+.pytest_cache/
+__pycache__/
+*.pyc
+build/
+dist/
+packages/flint/examples/web/dist/
+packages/nx-flint/bench/data/
+.DS_Store

@@ -1,0 +1,4 @@
+#!/bin/sh
+# flint without installing: build, run or set up Flint programs. Installed, `pip install -e packages/flint` provides it.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}" exec "${FLINT_PYTHON:-python3}" -m flintlang "$@"

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flint Particles</title>
+<style>
+  :root { --bg: #06070b; --fg: #e9ecf3; --muted: #8b91a4; --accent: #8ab4ff; --panel: rgba(16, 18, 26, 0.72); --line: rgba(255, 255, 255, 0.08); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 16px; left: 16px; right: 16px; max-width: 340px; padding: 14px 16px; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 12px; backdrop-filter: blur(10px); }
+  h1 { margin: 0 0 2px; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; }
+  p { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+  .row { display: flex; justify-content: space-between; padding: 4px 0; font-variant-numeric: tabular-nums; }
+  .row span:first-child { color: var(--muted); }
+  .on { color: var(--accent); font-weight: 600; }
+  button { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: rgba(138, 180, 255, 0.12);
+           color: var(--fg); font: inherit; cursor: pointer; }
+  button:hover { background: rgba(138, 180, 255, 0.2); }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>20,000 particles, simulated in Flint</h1>
+  <p>Python-syntax Flint compiled to WebAssembly computes every frame; three.js draws it.</p>
+  <div class="row"><span>Simulation step</span><span id="engine" class="on">Flint (WASM)</span></div>
+  <div class="row"><span>Flint step</span><span id="tf">–</span></div>
+  <div class="row"><span>JavaScript step</span><span id="tj">–</span></div>
+  <button id="toggle">Switch to JavaScript</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script type="module">
+import Flint from './dist/particles.js';
+
+const M = await Flint();
+const N = M._fl_count();
+
+// The same step written by hand in JavaScript, for comparison.
+const jp = new Float64Array(N * 3), jv = new Float64Array(N * 3);
+let seed = 12345;
+const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+for (let i = 0; i < N; i++) { jp[3 * i] = rnd() * 20 - 10; jp[3 * i + 1] = rnd() * 4 - 2; jp[3 * i + 2] = rnd() * 20 - 10; }
+function jsStep(dt, t) {
+  for (let i = 0; i < N; i++) {
+    const j = 3 * i, x = jp[j], y = jp[j + 1], z = jp[j + 2];
+    const r2 = x * x + y * y + z * z + 0.5, inv = 1 / (r2 ** 0.5);
+    const ax = -x * inv * 2 - z * 1.6 * inv;
+    const ay = -y * 3 + (((i * 7919) % 97) / 97 - 0.5) * 0.4 * (1 + 0.5 * (t % 3));
+    const az = -z * inv * 2 + x * 1.6 * inv;
+    jv[j] = jv[j] * 0.995 + ax * dt; jv[j + 1] = jv[j + 1] * 0.98 + ay * dt; jv[j + 2] = jv[j + 2] * 0.995 + az * dt;
+    jp[j] = x + jv[j] * dt; jp[j + 1] = y + jv[j + 1] * dt; jp[j + 2] = z + jv[j + 2] * dt;
+  }
+  return jp;
+}
+function flintStep(dt, t) {
+  const ptr = M._fl_step(dt, t);
+  return new Float64Array(M.HEAPF64.buffer, ptr, M._fl_ret_len());
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(0, 9, 22);
+camera.lookAt(0, 0, 0);
+const geom = new THREE.BufferGeometry();
+const buf = new Float32Array(N * 3);
+geom.setAttribute('position', new THREE.BufferAttribute(buf, 3));
+const colors = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) { const k = (i % 97) / 97; colors[3 * i] = 0.45 + 0.4 * k; colors[3 * i + 1] = 0.6 + 0.2 * (1 - k); colors[3 * i + 2] = 1; }
+geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+scene.add(new THREE.Points(geom, new THREE.PointsMaterial({ size: 0.06, vertexColors: true, transparent: true, opacity: 0.85 })));
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+let useFlint = true, t = 0;
+const avg = { flint: 0, js: 0 };
+const el = id => document.getElementById(id);
+el('toggle').onclick = () => {
+  useFlint = !useFlint;
+  el('engine').textContent = useFlint ? 'Flint (WASM)' : 'JavaScript';
+  el('toggle').textContent = useFlint ? 'Switch to JavaScript' : 'Switch to Flint';
+};
+
+// Headless benchmark hook: times many steps of each engine back to back.
+window.bench = (steps = 300) => {
+  const time = f => { const s = performance.now(); for (let i = 0; i < steps; i++) f(0.016, i * 0.016); return (performance.now() - s) / steps; };
+  time(flintStep); time(jsStep);  // warm-up
+  return { flint: time(flintStep), js: time(jsStep), n: N };
+};
+
+function frame() {
+  t += 0.016;
+  const s = performance.now();
+  const p = useFlint ? flintStep(0.016, t) : jsStep(0.016, t);
+  const ms = performance.now() - s;
+  const key = useFlint ? 'flint' : 'js';
+  avg[key] = avg[key] ? avg[key] * 0.95 + ms * 0.05 : ms;
+  el('tf').textContent = avg.flint ? `${avg.flint.toFixed(2)} ms` : '–';
+  el('tj').textContent = avg.js ? `${avg.js.toFixed(2)} ms` : '–';
+  for (let i = 0; i < buf.length; i++) buf[i] = p[i];
+  geom.attributes.position.needsUpdate = true;
+  scene.rotation.y += 0.0015;
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+window.ready = true;
+frame();
+</script>
+</body>
+</html>

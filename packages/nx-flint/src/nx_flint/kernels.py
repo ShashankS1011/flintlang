@@ -1,0 +1,161 @@
+"""Graph kernels over CSR arrays, compiled natively by Flint on first call.
+
+A graph arrives as `offs` (n + 1 offsets) and `tgts` (neighbour indexes): node v's neighbours are
+tgts[offs[v]:offs[v + 1]]. Each kernel follows NetworkX's own algorithm step for step, so the
+floating-point operations happen in the same order and results match NetworkX exactly.
+"""
+from flintlang import jit
+
+
+@jit
+def betweenness(offs: list[int], tgts: list[int], roffs: list[int], rtgts: list[int],
+                sources: list[int], endpoints: bool) -> list[float]:
+    # Brandes, as networkx's _single_source_shortest_path_basic + _accumulate_basic/_endpoints.
+    # Predecessors of w are its in-neighbours one level closer to s (roffs/rtgts: the reverse graph).
+    n = len(offs) - 1
+    bc = [0.0] * n
+    sigma = [0.0] * n
+    delta = [0.0] * n
+    dist = [-1] * n
+    order = [0] * n
+    for s in sources:
+        dist[s] = 0
+        sigma[s] = 1.0
+        order[0] = s
+        head = 0
+        tail = 1
+        while head < tail:
+            v = order[head]
+            head += 1
+            dv = dist[v] + 1
+            sv = sigma[v]
+            for i in range(offs[v], offs[v + 1]):
+                w = tgts[i]
+                if dist[w] < 0:
+                    dist[w] = dv
+                    order[tail] = w
+                    tail += 1
+                if dist[w] == dv:
+                    sigma[w] += sv
+        if endpoints:
+            bc[s] += tail - 1
+        j = tail - 1
+        while j >= 0:
+            w = order[j]
+            j -= 1
+            if w == s:
+                continue
+            coeff = (1 + delta[w]) / sigma[w]
+            dw = dist[w] - 1
+            for i in range(roffs[w], roffs[w + 1]):
+                v = rtgts[i]
+                if dist[v] == dw:
+                    delta[v] += sigma[v] * coeff
+            if endpoints:
+                bc[w] += delta[w] + 1
+            else:
+                bc[w] += delta[w]
+        for i in range(tail):
+            w = order[i]
+            dist[w] = -1
+            sigma[w] = 0.0
+            delta[w] = 0.0
+    return bc
+
+
+@jit
+def closeness(offs: list[int], tgts: list[int], sources: list[int], wf_improved: bool) -> list[float]:
+    # networkx.closeness_centrality with unweighted BFS distances.
+    n = len(offs) - 1
+    out = [0.0] * len(sources)
+    dist = [-1] * n
+    order = [0] * n
+    for k in range(len(sources)):
+        s = sources[k]
+        dist[s] = 0
+        order[0] = s
+        head = 0
+        tail = 1
+        totsp = 0
+        while head < tail:
+            v = order[head]
+            head += 1
+            totsp += dist[v]
+            for i in range(offs[v], offs[v + 1]):
+                w = tgts[i]
+                if dist[w] < 0:
+                    dist[w] = dist[v] + 1
+                    order[tail] = w
+                    tail += 1
+        c = 0.0
+        if totsp > 0 and n > 1:
+            c = (tail - 1.0) / totsp
+            if wf_improved:
+                c *= (tail - 1.0) / (n - 1)
+        out[k] = c
+        for i in range(tail):
+            dist[order[i]] = -1
+    return out
+
+
+@jit
+def triangles(offs: list[int], tgts: list[int]) -> list[int]:
+    # Triangles through each node of an undirected simple graph; self-loops are ignored.
+    n = len(offs) - 1
+    tri = [0] * n
+    mark = [-1] * n
+    for v in range(n):
+        for i in range(offs[v], offs[v + 1]):
+            mark[tgts[i]] = v
+        for i in range(offs[v], offs[v + 1]):
+            u = tgts[i]
+            if u <= v:
+                continue
+            for j in range(offs[u], offs[u + 1]):
+                w = tgts[j]
+                if w > u and mark[w] == v:
+                    tri[v] += 1
+                    tri[u] += 1
+                    tri[w] += 1
+    return tri
+
+
+@jit
+def core_number(offs: list[int], tgts: list[int]) -> list[int]:
+    # Batagelj-Zaversnik bin sort, the algorithm networkx.core_number uses.
+    n = len(offs) - 1
+    deg = [0] * n
+    md = 0
+    for v in range(n):
+        deg[v] = offs[v + 1] - offs[v]
+        if deg[v] > md:
+            md = deg[v]
+    start = [0] * (md + 2)
+    for v in range(n):
+        start[deg[v] + 1] += 1
+    for d in range(1, md + 2):
+        start[d] += start[d - 1]
+    pos = [0] * n
+    vert = [0] * n
+    fill = start[:]
+    for v in range(n):
+        pos[v] = fill[deg[v]]
+        vert[pos[v]] = v
+        fill[deg[v]] += 1
+    for i in range(n):
+        v = vert[i]
+        for k in range(offs[v], offs[v + 1]):
+            u = tgts[k]
+            if deg[u] > deg[v]:
+                du = deg[u]
+                pu = pos[u]
+                pw = start[du]
+                w = vert[pw]
+                if u != w:
+                    pos[u] = pw
+                    vert[pu] = w
+                    pos[w] = pu
+                    vert[pw] = u
+                start[du] += 1
+                deg[u] -= 1
+    return deg
