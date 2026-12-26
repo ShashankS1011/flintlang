@@ -350,6 +350,10 @@ template <class V> V dflt() { return V(); }
 // Each slot carries 32 bits of the key's hash, so a probe only touches the key
 // itself when the hashes already match. Erased slots become tombstones (-2).
 struct Slot { int32_t e; uint32_t h; };
+// KeyError(key), with the key's repr as CPython prints it (defined after repr below).
+template <class K> [[noreturn]] void key_error(const K& k);
+// What a dict is in Python, which decides what reading a missing key does.
+enum DictFlavor : uint8_t { D_DICT, D_COUNTER, D_INT, D_FLOAT, D_STR, D_LIST, D_SET, D_BOOL };  // D_INT..: defaultdict(int)...
 template <class K, class V> struct DictImpl {
   // Dense mode (int keys only): while keys stay small and non-negative, direct[k] holds the entry
   // index and a lookup is one array read. The first key outside that range switches to hashing.
@@ -362,6 +366,7 @@ template <class K, class V> struct DictImpl {
   uint64_t mask = 7;
   i64 live = 0;
   bool dense = kInt;
+  uint8_t flavor = D_DICT;
   DictImpl() { if (!kInt) slots.assign(8, Slot{-1, 0}); }
   i64 find(const K& k) const {
     if constexpr (kInt) {
@@ -471,6 +476,28 @@ template <class K, class V> struct Dict {
     }
     return d->ref(k);
   }
+  // d[k] as a value: a missing key is a KeyError in a dict, 0 (not stored) in a Counter, and a new
+  // default entry in a defaultdict. A copy (containers are handles, so it shares their storage): a
+  // reference could dangle when a later read in the same expression adds an entry.
+  V at(const K& k) const {
+    if constexpr (DictImpl<K, V>::kInt) {
+      auto* im = &*d;
+      if (im->dense && (uint64_t)k < im->direct.size()) { int32_t e = im->direct[(size_t)k]; if (e >= 0) return im->vals[e]; }
+    }
+    i64 r = d->find(k);
+    if (r >= 0) return d->vals[r];
+    return missing(k);
+  }
+  __attribute__((noinline)) V missing(const K& k) const {
+    if (d->flavor == D_DICT) key_error(k);
+    if (d->flavor == D_COUNTER) return dflt<V>();
+    return d->ref(k);
+  }
+  // d[k] op= v: reads d[k] first (a KeyError in a plain dict), then stores.
+  Store<V>& aug(const K& k) const {
+    if (d->flavor == D_DICT) { i64 r = d->find(k); if (r < 0) key_error(k); return d->vals[r]; }
+    return d->ref(k);
+  }
   bool has(const K& k) const { return d->find(k) >= 0; }
   V get(const K& k, const V& dv) const { i64 r = d->find(k); return r >= 0 ? (V)d->vals[r] : dv; }
   Store<V>& setdefault(const K& k, const V& dv) const {
@@ -482,13 +509,13 @@ template <class K, class V> struct Dict {
   }
   V pop(const K& k) const {
     i64 r = d->find(k);
-    if (r < 0) die("KeyError", "key not found");
+    if (r < 0) key_error(k);
     V x = d->vals[r];
     d->erase(k);
     return x;
   }
   V pop(const K& k, const V& dv) const { return has(k) ? pop(k) : dv; }
-  void erase(const K& k) const { if (!d->erase(k)) die("KeyError", "key not found"); }
+  void erase(const K& k) const { if (!d->erase(k)) key_error(k); }
   template <class F> void each(F f) const {
     for (size_t e = 0; e < d->keys.size(); e++) if (!d->dead[e]) f(d->keys[e], d->vals[e]);
   }
@@ -507,8 +534,8 @@ template <class K, class V> struct Dict {
     return r;
   }
   void update(const Dict& o) const { o.each([&](const K& k, auto& v) { d->ref(k) = v; }); }
-  void clear() const { *d = DictImpl<K, V>(); }
-  Dict copy() const { Dict r; update_into(r); return r; }
+  void clear() const { uint8_t f = d->flavor; *d = DictImpl<K, V>(); d->flavor = f; }
+  Dict copy() const { Dict r; r.d->flavor = d->flavor; update_into(r); return r; }
   void update_into(const Dict& r) const { each([&](const K& k, auto& v) { r.d->ref(k) = v; }); }
 };
 
@@ -1281,6 +1308,8 @@ inline void out_write(Str s) { put(g_out, s); maybe_flush(); }
 template <class T> Str to_str(const T& x) { std::string o; put(o, x); return mkstr(o); }
 inline Str to_str(Str s) { return s; }
 template <class T> Str repr(const T& x) { std::string o; putr(o, x); return mkstr(o); }
+template <class K> [[noreturn]] void key_error(const K& k) { std::string o; putr(o, k); die("KeyError", o.c_str()); }
+template <class D> D dflav(D d, uint8_t f) { d.d->flavor = f; return d; }
 
 // ---------- format specs ("{:>8.2f}", "%5d")
 
@@ -2253,8 +2282,8 @@ template <class T> T h_replace(const List<T>& h, const T& x) {
   return r;
 }
 
-template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; for (auto& x : *l.v) d[x] += 1; return d; }
-inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
+template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; d.d->flavor = D_COUNTER; for (auto& x : *l.v) d[x] += 1; return d; }
+inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; d.d->flavor = D_COUNTER; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
 template <> inline void Set<Str>::update(Str str) const { for (i64 i = 0; i < str.n; i++) add(ch1((unsigned char)str.p[i])); }
 inline Set<Str> set_from(Str s) { Set<Str> r; r.update(s); return r; }
 

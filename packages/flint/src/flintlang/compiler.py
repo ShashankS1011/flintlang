@@ -2016,7 +2016,8 @@ class Compiler:
                 out.append(f"{ind}if (!ub_{lhs}) unbound();")
         else:
             ref = self.fresh("_r")
-            pre = f"auto& {ref} = {self.g(s.target.value)}[{self.g(s.target.slice)}]; "
+            how = ".aug({})" if kind(self.t(s.target.value)) == "dict" else "[{}]"  # d[k] += v reads d[k] first
+            pre = f"auto& {ref} = {self.g(s.target.value)}{how.format(self.g(s.target.slice))}; "
             lhs = ref
         op = s.op
         simple = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
@@ -2435,7 +2436,8 @@ class Compiler:
             if k == "bytes":
                 return f"s_ord_at({c}, {self.g(n.slice)})"
             if k in ("list", "deque", "dict"):
-                return f"(({self.ct(tv)}){c}[{self.g(n.slice)}])" if kind(tv) == "bool" else f"{c}[{self.g(n.slice)}]"
+                at = f"{c}.at({self.g(n.slice)})" if k == "dict" else f"{c}[{self.g(n.slice)}]"  # a read: see Dict::at
+                return f"(({self.ct(tv)}){at})" if kind(tv) == "bool" else at
         if isinstance(n, ast.List):
             return f"{self.ct(tv)}{{{', '.join(self.g(e) for e in n.elts)}}}"
         if isinstance(n, ast.Set):
@@ -2819,7 +2821,7 @@ class Compiler:
             return f"set_from({self.g_setarg(args[0])})"
         if c == "collections.Counter":
             if not args:
-                return f"{self.ct(tv)}()"
+                return f"dflav({self.ct(tv)}(), D_COUNTER)"
             if kind(self.t(args[0])) == "str" and self.itk.get(id(args[0]), ("",))[0] == "value":
                 return f"counter_from({G(0)})"
             return f"counter_from({self.g_aslist(args[0])})"
@@ -2828,7 +2830,9 @@ class Compiler:
                 return f"{self.ct(tv)}()"
             return f"deque_from({self.g_aslist(args[0])})"
         if c == "collections.defaultdict":
-            return f"{self.ct(tv)}()"
+            fac = {"int": "D_INT", "float": "D_FLOAT", "str": "D_STR", "list": "D_LIST", "set": "D_SET",
+                   "bool": "D_BOOL"}[self.canonical(args[0])]
+            return f"dflav({self.ct(tv)}(), {fac})"
         if c == "dict.fromkeys":
             d, val = self.fresh("_d"), self.fresh("_v")
             lines = []

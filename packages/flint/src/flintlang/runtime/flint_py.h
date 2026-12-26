@@ -275,7 +275,7 @@ template <class T> bool from_py(PyObject* o, Set<T>& out) {
   return !PyErr_Occurred();
 }
 template <class K, class V> bool from_py(PyObject* o, Dict<K, V>& out) {
-  if (!PyDict_Check(o)) return false;
+  if (!PyDict_CheckExact(o)) return false;  // a Counter or defaultdict reads missing keys its own way: CPython
   PyObject *k, *v;
   Py_ssize_t pos = 0;
   while (PyDict_Next(o, &pos, &k, &v)) {
