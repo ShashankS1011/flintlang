@@ -1386,10 +1386,14 @@ inline void pad(std::string& o, std::string body, const Spec& p, char dalign) {
   else if (a == '^') { o.append(n / 2, p.fill); o += body; o.append(n - n / 2, p.fill); }
   else { o.append(n, p.fill); o += body; }
 }
+[[noreturn]] inline void bad_code(char t, const char* type) {
+  die("ValueError", (std::string("Unknown format code '") + t + "' for object of type '" + type + "'").c_str());
+}
 inline void fmt(std::string& o, double x, const char* spec) {
   Spec p = parse_spec(spec);
   std::string b;
   char t = p.type;
+  if (t && !strchr("eEfFgG%", t)) bad_code(t, "float");
   if (!t && p.prec < 0) put(b, x);
   else if (!t && std::isfinite(x)) {
     // No type but a precision: like 'g', yet switching to an exponent one digit sooner and always
@@ -1426,8 +1430,16 @@ inline void fmt(std::string& o, double x, const char* spec) {
 }
 inline void fmt(std::string& o, i64 x, const char* spec) {
   Spec p = parse_spec(spec);
-  if (p.type == 'f' || p.type == 'F' || p.type == 'e' || p.type == 'g' || p.type == '%') { fmt(o, (double)x, spec); return; }
+  if (p.type && strchr("eEfFgG%", p.type)) { fmt(o, (double)x, spec); return; }
+  if (p.prec >= 0) die("ValueError", "Precision not allowed in integer format specifier");
+  if (p.type && !strchr("bcdoxX", p.type)) bad_code(p.type, "int");
   std::string b;
+  if (p.type == 'c') {
+    if (x < 0 || x > 127) beyond_native("format code 'c' past ASCII");
+    b = std::string(1, (char)x);
+    pad(o, b, p, '<');
+    return;
+  }
   if (p.type == 'x' || p.type == 'X' || p.type == 'o' || p.type == 'b') {
     int base = p.type == 'o' ? 8 : p.type == 'b' ? 2 : 16;
     char buf[80];
@@ -1448,6 +1460,7 @@ inline void fmt(std::string& o, Num x, const char* spec) {
 }
 inline void fmt(std::string& o, Str s, const char* spec) {
   Spec p = parse_spec(spec);
+  if (p.type && p.type != 's') bad_code(p.type, "str");
   std::string b(s.p, (size_t)(p.prec >= 0 ? std::min<i64>(p.prec, s.n) : s.n));
   pad(o, b, p, '<');
 }
