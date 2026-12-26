@@ -1,4 +1,5 @@
 """`flint run` on programs that fail or exit: same exit code and error as CPython, without Flint's own frames."""
+import os
 import subprocess
 import sys
 
@@ -117,3 +118,16 @@ def test_errors_match_python(tmp_path, expr):
                                   "math.pow(10, 400 * n)", "math.acos(2 * n)"])
 def test_math_errors_match_python(tmp_path, expr):
     test_errors_match_python(tmp_path, expr)
+
+
+def test_loops_of_functions_that_stay_in_python_are_outlined(tmp_path):
+    prog = os.path.join(os.path.dirname(__file__), "programs", "outline_loops.py")
+    data = open(prog[:-3] + ".in").read()
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", prog], input=data, capture_output=True, text=True,
+                         env={**os.environ, "FLINT_REPORT": "1"})
+    report = got.stderr
+    assert "main: loop at line 16 (int, int, int, int) -> native" in report
+    assert "main: loop at line 26 (int, int) -> native" in report
+    assert "main: loop at line 30 (int) -> native, but a call fell back to python (an int outgrew 64 bits)" in report
+    assert "main: loop at line 33 (list[int]) -> python: __flint_main_L33() changes a container it was given" in report
+    assert "loop at line 37" not in report
