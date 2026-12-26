@@ -148,3 +148,21 @@ def test_backend_failure_runs_in_python(tmp_path):
     b = subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "x")],
                        capture_output=True, text=True, env=env)
     assert b.returncode == 2 and "rejected" in b.stderr
+
+
+def test_unrunnable_paths_fail_like_python(tmp_path):
+    # A missing file, a directory, a binary file, an unreadable file: python3's own message and exit code.
+    (tmp_path / "adir").mkdir()
+    (tmp_path / "bin.py").write_bytes(b"\x00\x01\xff\xfe")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__main__.py").write_text("print('run as a directory')\n")
+    paths = ["nope.py", "adir", "bin.py", "pkg"]
+    if os.geteuid() != 0:  # root can read anything
+        (tmp_path / "locked.py").write_text("print(1)\n")
+        (tmp_path / "locked.py").chmod(0)
+        paths.append("locked.py")
+    for name in paths:
+        p = str(tmp_path / name)
+        want = subprocess.run([sys.executable, p], capture_output=True, text=True)
+        got = subprocess.run([sys.executable, "-m", "flintlang", "run", p], capture_output=True, text=True)
+        assert (got.returncode, got.stdout, got.stderr) == (want.returncode, want.stdout, want.stderr), name

@@ -3182,6 +3182,19 @@ def build_web(path, out, node=False):
         sys.exit(2)
 
 
+def plain_source(path):
+    """True if `path` is a readable file of UTF-8 text, the only kind Flint compiles."""
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as f:
+            data = f.read()
+        data.decode("utf-8")
+        return b"\0" not in data
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def run_memo(path):
     try:
         st = os.stat(path)
@@ -3223,6 +3236,10 @@ def main(argv):
             out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.splitext(path)[0]
         t0 = time.time()
         if cmd == "run":
+            py = os.environ.get("FLINT_PYTHON", sys.executable)
+            if not plain_source(path):
+                # Missing, unreadable, a directory, binary, another encoding: CPython says what it says.
+                os.execv(py, [py, path] + argv[2:])
             # Remember, per source file version, whether it compiles whole, so a restart skips type inference.
             memo = run_memo(path)
             known = None
@@ -3232,7 +3249,6 @@ def main(argv):
             except OSError:
                 pass
             # If the native run meets something only CPython does exactly, it starts over in CPython.
-            py = os.environ.get("FLINT_PYTHON", sys.executable)
             os.environ["FLINT_RERUN"] = f"{py}\n{os.path.abspath(path)}\n{SRC}"
             if known and known[0] == "native" and os.path.exists(known[1]):
                 os.execv(known[1], [known[1]] + argv[2:])
