@@ -263,7 +263,18 @@ template <class T> struct List {
   i64 count(const T& x) const { i64 c = 0; for (auto& y : *v) c += ((T)y == x); return c; }
 };
 template <class T> bool operator==(const List<T>& a, const List<T>& b) { return *a.v == *b.v; }
-template <class T> bool operator<(const List<T>& a, const List<T>& b) { return *a.v < *b.v; }
+template <class T> bool operator!=(const List<T>& a, const List<T>& b) { return !(a == b); }
+// list_richcompare: the first items that differ (by ==) decide, else the lengths do.
+template <class T, class F> bool l_order(const List<T>& a, const List<T>& b, F op) {
+  size_t n = std::min(a.v->size(), b.v->size()), i = 0;
+  while (i < n && (T)(*a.v)[i] == (T)(*b.v)[i]) i++;
+  if (i < n) return op((T)(*a.v)[i], (T)(*b.v)[i]);
+  return op(a.v->size(), b.v->size());
+}
+template <class T> bool operator<(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x < y; }); }
+template <class T> bool operator<=(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x <= y; }); }
+template <class T> bool operator>(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x > y; }); }
+template <class T> bool operator>=(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x >= y; }); }
 
 template <class T> List<T> l_fill(i64 n, const T& x) { List<T> r; if (n > 0) r.v->assign((size_t)n, x); return r; }
 template <class T> List<T> l_mul(const List<T>& l, i64 n) {
@@ -1082,6 +1093,68 @@ inline i64 round_(i64 x, i64 n) {  // ints stay ints; ties go to the even multip
 inline i64 iabs(i64 x) { return x < 0 ? ck_neg(x) : x; }
 inline double iabs(double x) { return std::fabs(x); }
 
+// ---------- Num: a variable, list element or dict value that holds an int at one point and a float (or a
+// bool) at another, as Python allows (`x = 0` then `x += 0.5`). Only places where type inference finds such a
+// mix get one; everything else stays a plain i64 or double. The tag decides each operation as CPython would.
+struct Num {
+  union { i64 i; double d; };
+  uint8_t t;  // 0 bool, 1 int, 2 float
+  Num() : i(0), t(1) {}
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+  Num(I v) : i((i64)v), t(1) {}
+  Num(bool b) : i(b), t(0) {}
+  Num(B8 b) : i(b.x), t(0) {}
+  Num(double v) : d(v), t(2) {}
+  double f() const { return t == 2 ? d : (double)i; }
+  explicit operator double() const { return f(); }
+};
+inline bool truthy(Num x) { return x.t == 2 ? x.d != 0 : x.i != 0; }
+inline bool n_fl(Num a, Num b) { return (a.t | b.t) & 2; }  // a float is involved: the result is a float
+inline Num n_add(Num a, Num b) { return n_fl(a, b) ? Num(a.f() + b.f()) : Num(ck_add(a.i, b.i)); }
+inline Num n_sub(Num a, Num b) { return n_fl(a, b) ? Num(a.f() - b.f()) : Num(ck_sub(a.i, b.i)); }
+inline Num n_mul(Num a, Num b) { return n_fl(a, b) ? Num(a.f() * b.f()) : Num(ck_mul(a.i, b.i)); }
+inline double n_div(Num a, Num b) { return n_fl(a, b) ? tdiv(a.f(), b.f()) : idiv(a.i, b.i); }
+inline Num n_fdiv(Num a, Num b) { return n_fl(a, b) ? Num(fdiv(a.f(), b.f())) : Num(fdiv(a.i, b.i)); }
+inline Num n_mod(Num a, Num b) { return n_fl(a, b) ? Num(fmod_(a.f(), b.f())) : Num(fmod_(a.i, b.i)); }
+inline Num n_pow(Num a, Num b) {  // int ** negative int is float ** float in CPython
+  if (n_fl(a, b) || b.i < 0) return Num(f_pow(a.f(), b.f()));
+  return Num(ipow(a.i, b.i));
+}
+inline Num n_neg(Num a) { return a.t == 2 ? Num(-a.d) : Num(ck_neg(a.i)); }
+inline Num n_pos(Num a) { return a.t == 2 ? a : Num(a.i); }  // +True is 1
+inline Num iabs(Num a) { return a.t == 2 ? Num(std::fabs(a.d)) : Num(iabs(a.i)); }
+inline Num fdiv(Num a, Num b) { return n_fdiv(a, b); }
+inline Num fmod_(Num a, Num b) { return n_mod(a, b); }
+inline i64 f2i(Num a) { return a.t == 2 ? f2i(a.d) : a.i; }
+inline i64 n_floor(Num a) { return a.t == 2 ? f2i(std::floor(a.d)) : a.i; }
+inline i64 n_ceil(Num a) { return a.t == 2 ? f2i(std::ceil(a.d)) : a.i; }
+inline i64 round_(Num a) { return a.t == 2 ? round_(a.d) : a.i; }
+inline Num round_(Num a, i64 n) { return a.t == 2 ? Num(round_(a.d, n)) : Num(round_(a.i, n)); }
+// Compared exactly, as CPython does: -1, 0, 1, or 2 when a NaN is involved.
+inline int n_cmp(Num a, Num b) {
+  if (!n_fl(a, b)) return a.i < b.i ? -1 : a.i > b.i;
+  if (a.t == 2 && b.t == 2) return a.d < b.d ? -1 : a.d > b.d ? 1 : a.d == b.d ? 0 : 2;
+  return a.t == 2 ? cmp_if(a.d, b.i) : cmp_if(a.i, b.d);
+}
+inline bool operator==(Num a, Num b) { return n_cmp(a, b) == 0; }
+inline bool operator!=(Num a, Num b) { return n_cmp(a, b) != 0; }
+inline bool operator<(Num a, Num b) { return n_cmp(a, b) == -1; }
+inline bool operator>(Num a, Num b) { return n_cmp(a, b) == 1; }
+inline bool operator<=(Num a, Num b) { int c = n_cmp(a, b); return c == -1 || c == 0; }
+inline bool operator>=(Num a, Num b) { int c = n_cmp(a, b); return c == 1 || c == 0; }
+// Equal numbers hash equally (1, 1.0 and True are one dict key), and sets use CPython's own hash.
+inline uint64_t fhash(Num x) {
+  if (x.t != 2) return fhash(x.i);
+  if (x.d >= -9223372036854775808.0 && x.d < 9223372036854775808.0 && x.d == std::floor(x.d)) return fhash((i64)x.d);
+  return fhash(x.d);
+}
+inline i64 py_hash(Num x) { return x.t == 2 ? py_hash(x.d) : x.t == 1 ? py_hash(x.i) : x.i; }
+// Values that compare equal yet print differently (1 and 1.0): sorting them must keep their order, as Python's does.
+template <class T> struct EqDistinct : std::false_type {};
+template <> struct EqDistinct<Num> : std::true_type {};
+template <class... Ts> struct EqDistinct<std::tuple<Ts...>> : std::bool_constant<(EqDistinct<Ts>::value || ...)> {};
+template <class T> struct EqDistinct<List<T>> : EqDistinct<T> {};
+
 // ---------- str(), print and repr
 
 inline void put(std::string& o, Str s) { o.append(s.p, (size_t)s.n); }
@@ -1143,6 +1216,7 @@ inline void putr(std::string& o, Str s) {
   }
   o += q;
 }
+inline void put(std::string& o, Num x) { if (x.t == 2) put(o, x.d); else if (x.t == 1) put(o, x.i); else put(o, (bool)x.i); }
 template <class T> void put(std::string& o, const List<T>& l);
 template <class... Ts> void put(std::string& o, const std::tuple<Ts...>& t);
 template <class K, class V> void put(std::string& o, const Dict<K, V>& d);
@@ -1270,6 +1344,9 @@ inline void fmt(std::string& o, bool x, const char* spec) {
   if (*spec) fmt(o, (i64)x, spec);
   else put(o, x);
 }
+inline void fmt(std::string& o, Num x, const char* spec) {
+  if (x.t == 2) fmt(o, x.d, spec); else if (x.t == 1) fmt(o, x.i, spec); else fmt(o, (bool)x.i, spec);
+}
 inline void fmt(std::string& o, Str s, const char* spec) {
   Spec p = parse_spec(spec);
   std::string b(s.p, (size_t)(p.prec >= 0 ? std::min<i64>(p.prec, s.n) : s.n));
@@ -1305,6 +1382,7 @@ template <class A> const char* pct_one(std::string& o, const char* f, const A& a
   char t = *f ? *f++ : 's';
   if (t == 'd' || t == 'i' || t == 'u') {
     if constexpr (std::is_same_v<A, double>) fmt(o, (i64)a, spec.c_str());
+    else if constexpr (std::is_same_v<A, Num>) fmt(o, f2i(a), spec.c_str());
     else fmt(o, a, spec.c_str());
   } else if (t == 's' || t == 'r') fmt(o, a, spec.c_str());
   else { spec += t; fmt(o, a, spec.c_str()); }
@@ -1977,7 +2055,10 @@ inline void l_sort(const List<i64>& l, bool rev) {
   if (rev) std::reverse(l.v->begin(), l.v->end());
 }
 template <class T> void l_sort(const List<T>& l, bool rev) {
-  if (!rev) std::sort(l.v->begin(), l.v->end());
+  if constexpr (EqDistinct<T>::value) {
+    if (!rev) std::stable_sort(l.v->begin(), l.v->end());
+    else std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
+  } else if (!rev) std::sort(l.v->begin(), l.v->end());
   else std::sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
 }
 template <class T, class F> void l_sort(const List<T>& l, F key, bool rev) {
@@ -2068,6 +2149,19 @@ template <int V> struct Summer<double, V> {
     if (!any && !float_start) beyond_native("sum() of no items is the int 0, not a float");
     return (lo && std::isfinite(lo)) ? hi + lo : hi;
   }
+};
+// A sum of ints and floats mixed, as builtin_sum does it: exact ints until the first float, then floats.
+template <int V> struct Summer<Num, V> {
+  Summer<double, V> f{0.0, true};
+  i64 s = 0;
+  bool fm = false;
+  Summer(Num start, bool) { if (start.t == 2) { fm = true; f.hi = start.d; } else s = start.i; }
+  void add(Num x) {
+    if (fm) { if (x.t == 2) f.add(x.d); else f.add(x.i); }
+    else if (x.t != 2) s = ck_add(s, x.i);
+    else { fm = true; f.hi = (double)s + x.d; }  // int + float, then the float loop
+  }
+  Num get() const { return fm ? Num(f.get()) : Num(s); }
 };
 template <class R, int V, class T, class S> R l_sum(const List<T>& l, S start, bool float_start) {
   Summer<R, V> acc((R)start, float_start);

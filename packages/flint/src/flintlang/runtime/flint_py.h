@@ -48,6 +48,7 @@ inline Py to_py(i64 x) { return Py(PyLong_FromLongLong(x)); }
 inline Py to_py(double x) { return Py(PyFloat_FromDouble(x)); }
 inline Py to_py(bool x) { return Py(PyBool_FromLong(x)); }
 inline Py to_py(B8 x) { return to_py((bool)x); }
+inline Py to_py(Num x) { return x.t == 2 ? to_py(x.d) : x.t == 1 ? to_py(x.i) : to_py((bool)x.i); }
 inline Py to_py(Str s) { return Py(PyUnicode_DecodeUTF8(s.p, (Py_ssize_t)s.n, "surrogateescape")); }
 inline Py to_py(Bytes s) { return Py(PyBytes_FromStringAndSize(s.p, (Py_ssize_t)s.n)); }
 template <class T> Py to_py(const List<T>& l) {
@@ -168,6 +169,14 @@ inline bool from_py(PyObject* o, double& out) {
   return false;
 }
 inline bool from_py(PyObject* o, bool& out) { if (!PyBool_Check(o)) return false; out = o == Py_True; return true; }
+inline bool from_py(PyObject* o, Num& out) {
+  if (PyBool_Check(o)) { out = Num(o == Py_True); return true; }
+  if (PyFloat_Check(o)) { out = Num(PyFloat_AS_DOUBLE(o)); return true; }
+  i64 v;
+  if (!from_py(o, v)) return false;
+  out = Num(v);
+  return true;
+}
 inline bool from_py(PyObject* o, Str& out) {
   if (!PyUnicode_Check(o) || !PyUnicode_IS_ASCII(o)) return false;  // Flint strings are bytes; non-ASCII stays in CPython
   Py_ssize_t n;

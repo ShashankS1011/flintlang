@@ -183,9 +183,6 @@ the graph, and every row checks that the result equals NetworkX's. Timings vary 
 
 ## Honest limits
 
-- **One variable holding both an int and a float.** Every variable has one type in compiled code, so
-  `x = 0` followed later by `x += 0.5` makes `x` a float throughout: printing it before that line
-  shows `0.0` where Python shows `0`. This is the biggest known difference from CPython.
 - **macOS only so far.** CI runs on macOS; Linux support and a Linux CI matrix are in review
   ([#11](https://github.com/okarin1511/flintlang/pull/11)).
 - **The compiled subset is small:** no classes, exceptions, generators or nested functions natively.
