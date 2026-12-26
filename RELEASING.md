@@ -16,9 +16,11 @@ Neither project exists on PyPI yet, so each needs a *pending* publisher:
    - Environment name: `pypi`
 
    and click **Add**.
-3. Do the same again with PyPI Project Name `nx-flint` (all other fields identical).
-4. On GitHub, open the repository's **Settings → Environments → New environment**, name it `pypi`, and
-   (recommended) add yourself under **Required reviewers**, so every upload waits for your click.
+3. Do the same again with PyPI Project Name `nx-flint` and Environment name **`pypi-nx-flint`** (all
+   other fields identical). PyPI refuses two pending publishers with the same repository, workflow and
+   environment, which is why each project has its own environment.
+4. On GitHub, **Settings → Environments** has `pypi` and `pypi-nx-flint`, each limited to `v*` tags and
+   with the maintainer as required reviewer, so every upload waits for a click.
 
 The first successful upload turns each pending publisher into a normal one and creates the project.
 

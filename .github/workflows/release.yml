@@ -38,7 +38,9 @@ jobs:
           name: dist
           path: dist/
 
-  publish:
+  # One job per project: PyPI ties each trusted publisher to one (repository, workflow, environment)
+  # while it is pending, so the two projects publish from separate environments.
+  publish-flintlang:
     needs: build
     runs-on: ubuntu-latest
     environment:
@@ -50,4 +52,20 @@ jobs:
         with:
           name: dist
           path: dist/
+      - run: rm -f dist/nx_flint-* dist/nx-flint-* && ls dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-nx-flint:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-nx-flint
+    permissions:
+      id-token: write  # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - run: find dist -type f ! -name 'nx_flint-*' ! -name 'nx-flint-*' -delete && ls dist
       - uses: pypa/gh-action-pypi-publish@release/v1
