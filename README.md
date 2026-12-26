@@ -50,7 +50,7 @@ On the 19k-node astro-ph collaboration graph, `closeness_centrality` goes from *
 
 ## What's new
 
-| | |
+| Change | What it means |
 |---|---|
 | **Python-exact ints** | Native ints never wrap. `**`, `<<`, `//`, `%`, `int()` and `math` are checked, and an int past 64 bits reruns the program in CPython before any output is seen. |
 | **Python-exact floats** | `round(2.675, 2)` is `2.67`, `int / int` and int-vs-float compares are correctly rounded, `math` raises Python's errors, and `sum()` is CPython's compensated sum. |
