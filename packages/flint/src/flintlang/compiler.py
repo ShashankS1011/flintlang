@@ -2153,8 +2153,12 @@ class Compiler:
             if how[0] == "items":
                 return mk("tuple", arg(dt, 0), arg(dt, 1))
             return arg(dt, 0 if how[0] == "keys" else 1)
-        if how and how[0] in ("enumerate", "zip"):
+        if how and how[0] in ("enumerate", "zip") and id(it) in self.nt:
             return arg(self.t(it), 0)
+        if how and how[0] == "enumerate":  # list(enumerate(xs)): the call itself was only looped over
+            return mk("tuple", mk("int"), self.elem_tv(it.args[0]))
+        if how and how[0] == "zip":
+            return mk("tuple", *[self.elem_tv(a) for a in it.args])
         if how and how[0] == "reversed":
             return self.elem_tv(it.args[0])
         t = self.t(it)
