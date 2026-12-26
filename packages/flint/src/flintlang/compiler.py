@@ -1148,11 +1148,10 @@ class Compiler:
             if c in ("min", "max") and nargs >= 2:
                 ts = [A(i) for i in range(nargs)]
                 r = TV()  # one of the arguments, with its own type: min(1, 2.5) is the int 1
+                if any(kind(t) is None for t in ts) and not self.final:
+                    return None
                 for t, a in zip(ts, args):
-                    if kind(t) is None:
-                        return None
-                for t, a in zip(ts, args):
-                    self.flow(r, t, a)
+                    self.flow(r, t if kind(t) is not None else mk("int"), a)  # unknown at the end: an int (sum([]))
                 return r
             if nargs == 0:
                 if c in ("list", "collections.deque"):
