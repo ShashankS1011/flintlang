@@ -24,6 +24,10 @@ CASES = [
     ("clustering", lambda G, **b: nx.clustering(G, **b)),
     ("transitivity", lambda G, **b: nx.transitivity(G, **b)),
     ("core_number", lambda G, **b: nx.core_number(G, **b)),
+    ("square_clustering", lambda G, **b: nx.square_clustering(G, **b)),
+    ("connected_components", lambda G, **b: [sorted(c) for c in nx.connected_components(G, **b)]),
+    ("single_source_shortest_path_length", lambda G, **b: nx.single_source_shortest_path_length(G, 0, **b)),
+    ("all_pairs_shortest_path_length", lambda G, **b: dict(nx.all_pairs_shortest_path_length(G, **b))),
 ]
 
 
@@ -54,8 +58,8 @@ def main():
         sys.stdout.write(f"\n{name}: {G.number_of_nodes():,} nodes, {G.number_of_edges():,} edges\n")
         sys.stdout.write(f"{'algorithm':32} {'networkx':>10} {'nx-flint':>10} {'speedup':>8}  identical\n")
         for label, run in CASES:
-            if name == "astro" and "weighted (distance=)" in label:
-                continue  # all-pairs Dijkstra on 19k nodes takes networkx most of an hour
+            if name == "astro" and ("weighted (distance=)" in label or label.startswith("all_pairs")):
+                continue  # all-pairs on 19k nodes: most of an hour (Dijkstra), or 361M dict entries (BFS)
             warm = nx.barabasi_albert_graph(400, 3, seed=1)
             nx.set_edge_attributes(warm, 0.5, "w")
             run(warm, backend="flint")  # compile once (cached on disk afterwards)

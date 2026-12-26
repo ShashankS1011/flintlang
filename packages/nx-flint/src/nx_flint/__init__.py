@@ -1,7 +1,9 @@
 """nx-flint: a NetworkX backend whose algorithms run as native code compiled by Flint."""
 
 FUNCTIONS = ["betweenness_centrality", "closeness_centrality", "triangles", "clustering",
-             "average_clustering", "transitivity", "core_number"]
+             "average_clustering", "transitivity", "core_number", "connected_components",
+             "number_connected_components", "single_source_shortest_path_length", "all_pairs_shortest_path_length",
+             "square_clustering"]
 
 
 def get_info():

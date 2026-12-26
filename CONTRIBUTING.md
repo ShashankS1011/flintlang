@@ -32,7 +32,7 @@ NetworkX returns (`==`, not approximately) on a set of varied graphs, and must a
 A new algorithm needs its graphs and calls added to `test_matches_networkx.py`.
 
 **`make test-nx-upstream`**: NetworkX's own test files for the implemented algorithms, run with every
-graph routed to the flint backend (`--backend flint --fallback-to-nx`). It currently reports 185 passed.
+graph routed to the flint backend (`--backend flint --fallback-to-nx`). It currently reports 211 passed.
 A new algorithm should add its NetworkX test file to the `test-nx-upstream` target in the `Makefile`.
 
 ## Adding a NetworkX algorithm

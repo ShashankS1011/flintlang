@@ -27,6 +27,9 @@ Apple M-series, real graphs from SNAP, times include converting the graph (`make
 | transitivity | 0.96s | 0.020s | **49x** | 1.58s | 0.059s | **27x** |
 | triangles | 0.17s | 0.018s | 10x | 0.28s | 0.050s | 6x |
 | core_number | 0.04s | 0.007s | 6x | 0.22s | 0.038s | 6x |
+| square_clustering | 1.72s | 0.147s | **12x** | | | |
+| all_pairs_shortest_path_length | 11.37s | 1.52s | **7x** | | | |
+| connected_components, single_source_shortest_path_length | 0.00s | 0.006s | (conversion) | | | |
 
 ## How
 
@@ -39,7 +42,7 @@ types it sees (cached on disk). `interface.py` converts graphs and reuses Networ
 
 `make test-nx-flint` compares every function with NetworkX on varied graphs. `make test-nx-upstream`
 runs NetworkX's own test files for these algorithms with every graph routed to this backend
-(185 pass; 78 of those calls use multigraphs, weighted or directed clustering, or `sp=`, and are
+(211 pass; 78 of those calls use multigraphs, weighted or directed clustering, or `sp=`, and are
 handed back to NetworkX).
 
 Weighted shortest paths mirror `_single_source_dijkstra_path_basic` and `_dijkstra_multisource`

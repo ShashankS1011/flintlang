@@ -20,7 +20,8 @@ test-nx-flint:
 test-nx-upstream:
 	cd $(NX_TESTS)/.. && $(abspath $(PY)) -m pytest -q -p no:cacheprovider -W ignore --backend flint --fallback-to-nx \
 		algorithms/centrality/tests/test_betweenness_centrality.py algorithms/centrality/tests/test_closeness_centrality.py \
-		algorithms/tests/test_cluster.py algorithms/tests/test_core.py
+		algorithms/tests/test_cluster.py algorithms/tests/test_core.py algorithms/components/tests/test_connected.py \
+		algorithms/shortest_paths/tests/test_unweighted.py
 
 bench-nx:
 	$(PY) -W ignore packages/nx-flint/bench/bench.py all

@@ -292,3 +292,129 @@ def closeness_weighted(offs: list[int], tgts: list[int], wts: list[float], skip:
             done[w] = False
             has_seen[w] = False
     return out
+
+
+@jit
+def components(offs: list[int], tgts: list[int]) -> list[int]:
+    # networkx.connected_components: _plain_bfs from each unseen node, in node order. Returns the nodes in
+    # the order each component's BFS adds them, then, after a -1, where each component starts.
+    n = len(offs) - 1
+    seen = [False] * n
+    order = [0] * n
+    starts = []
+    tail = 0
+    for s in range(n):
+        if seen[s]:
+            continue
+        starts.append(tail)
+        seen[s] = True
+        order[tail] = s
+        tail += 1
+        head = tail - 1
+        while head < tail:
+            v = order[head]
+            head += 1
+            for i in range(offs[v], offs[v + 1]):
+                w = tgts[i]
+                if not seen[w]:
+                    seen[w] = True
+                    order[tail] = w
+                    tail += 1
+    return order + [-1] + starts
+
+
+@jit
+def bfs_lengths(offs: list[int], tgts: list[int], sources: list[int], cutoff: float) -> list[int]:
+    # networkx._single_shortest_path_length from each source: per source, the reached nodes in the order
+    # networkx yields them, each followed by its level, then -1.
+    n = len(offs) - 1
+    level_of = [-1] * n
+    order = [0] * n
+    out = []
+    for s in sources:
+        level_of[s] = 0
+        order[0] = s
+        tail = 1
+        head = 0
+        level = 0
+        out.append(s)
+        out.append(0)
+        while head < tail and cutoff > level:
+            level += 1
+            end = tail
+            while head < end:
+                v = order[head]
+                head += 1
+                for i in range(offs[v], offs[v + 1]):
+                    w = tgts[i]
+                    if level_of[w] < 0:
+                        level_of[w] = level
+                        order[tail] = w
+                        tail += 1
+                        out.append(w)
+                        out.append(level)
+        out.append(-1)
+        for i in range(tail):
+            level_of[order[i]] = -1
+    return out
+
+
+@jit
+def squares(offs: list[int], tgts: list[int], nodes: list[int]) -> list[int]:
+    # networkx.square_clustering's integer counts for each node v (neighbour sets exclude self-loops):
+    # [degree - 1, squares, potential] per node; networkx divides squares / potential in Python.
+    n = len(offs) - 1
+    deg = [0] * n
+    for v in range(n):
+        for i in range(offs[v], offs[v + 1]):
+            if tgts[i] != v:
+                deg[v] += 1
+    inv = [False] * n
+    mark = [-1] * n
+    out = []
+    for v in nodes:
+        dm1 = deg[v] - 1
+        if dm1 <= 0:
+            out.append(dm1)
+            out.append(0)
+            out.append(0)
+            continue
+        for i in range(offs[v], offs[v + 1]):
+            if tgts[i] != v:
+                inv[tgts[i]] = True
+        uw_degrees = 0
+        uw_count = deg[v] * dm1
+        tri = 0
+        sq = 0
+        two = []
+        for i in range(offs[v], offs[v + 1]):
+            u = tgts[i]
+            if u == v:
+                continue
+            uw_degrees += deg[u] * dm1
+            p2 = 0
+            for j in range(offs[u], offs[u + 1]):
+                x = tgts[j]
+                if x == u:
+                    continue
+                if inv[x]:
+                    p2 += 1
+                elif x != v and mark[x] != v:
+                    mark[x] = v
+                    two.append(x)
+            tri += p2
+            sq += p2 * (p2 - 1)
+        for x in two:
+            p2 = 0
+            for j in range(offs[x], offs[x + 1]):
+                y = tgts[j]
+                if y != x and inv[y]:
+                    p2 += 1
+            sq += p2 * (p2 - 1)
+        sq //= 2
+        out.append(dm1)
+        out.append(sq)
+        out.append(uw_degrees - uw_count - tri - sq)
+        for i in range(offs[v], offs[v + 1]):
+            inv[tgts[i]] = False
+    return out
