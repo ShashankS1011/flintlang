@@ -2053,7 +2053,7 @@ class Compiler:
         if isinstance(s.target, ast.Name):
             lhs, pre = self.bind[id(s.target)], ""
             if id(s.target) in self.ub_reads:
-                out.append(f"{ind}if (!ub_{lhs}) unbound();")
+                out.append(f'{ind}if (!ub_{lhs}) unbound("{s.target.id}", {"false" if lhs.startswith("gv_") else "true"});')
         else:
             ref = self.fresh("_r")
             how = ".aug({})" if kind(self.t(s.target.value)) == "dict" else "[{}]"  # d[k] += v reads d[k] first
@@ -2398,7 +2398,8 @@ class Compiler:
                 return cstr("__main__")
             if id(n) in self.bind:
                 if id(n) in self.ub_reads and self.ub_flag(self.bind[id(n)]):
-                    return f"(ub_{self.bind[id(n)]} || unbound(), {self.bind[id(n)]})"
+                    c = self.bind[id(n)]
+                    return f'(ub_{c} || unbound("{n.id}", {"false" if c.startswith("gv_") else "true"}), {c})'
                 return self.bind[id(n)]
             return self.g_const_name(self.canonical(n), n)
         if isinstance(n, ast.Attribute):

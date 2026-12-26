@@ -116,8 +116,18 @@ inline int g_py_minor = 13;
 }
 
 // A variable read before anything was assigned to it: CPython raises NameError or UnboundLocalError (with
-// its own wording and suggestions), so the program reruns there.
-[[noreturn]] __attribute__((cold, noinline)) inline bool unbound() { beyond_native("a variable was read before it was assigned"); }
+// its own wording and suggestions), so the program reruns there; a standalone binary raises it itself.
+[[noreturn]] __attribute__((cold, noinline)) inline bool unbound(const char* name, bool local) {
+#ifdef FLINT_EXT
+  beyond_native("a variable was read before it was assigned");
+#else
+  rerun_in_python("a variable was read before it was assigned");
+  std::string n(name);
+  if (!local) die("NameError", ("name '" + n + "' is not defined").c_str());
+  die("UnboundLocalError", (g_py_minor >= 11 ? "cannot access local variable '" + n + "' where it is not associated with a value"
+                                             : "local variable '" + n + "' referenced before assignment").c_str());
+#endif
+}
 
 // 64-bit integer arithmetic, checked: where Python would grow the int, the work moves to CPython.
 [[noreturn]] inline void int_overflow() { beyond_native("an int outgrew 64 bits"); }

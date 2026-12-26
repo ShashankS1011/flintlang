@@ -140,6 +140,11 @@ def test_unbound_reads_fail_like_python(tmp_path, src):
     got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], capture_output=True, text=True)
     assert (got.returncode, got.stdout) == (want.returncode, want.stdout) and want.returncode == 1
     assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]
+    # A standalone binary cannot rerun in CPython: it raises the same error itself (without the
+    # "Did you mean" suggestion CPython 3.12+ adds).
+    alone = subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True)
+    assert (alone.returncode, alone.stdout) == (1, want.stdout)
+    assert alone.stderr.splitlines()[-1] == want.stderr.splitlines()[-1].split(". Did you mean")[0]
 
 
 @pytest.mark.parametrize("src", [
