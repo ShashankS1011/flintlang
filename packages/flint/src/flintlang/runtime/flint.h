@@ -1191,6 +1191,15 @@ inline i64 py_hash(Num x) { return x.t == 2 ? py_hash(x.d) : x.t == 1 ? py_hash(
 // Values that compare equal yet print differently (1 and 1.0): sorting them must keep their order, as Python's does.
 template <class T> struct EqDistinct : std::false_type {};
 template <> struct EqDistinct<Num> : std::true_type {};
+// Floats: only 0.0 and -0.0 are equal yet print differently, so a sort is stable only when a zero is present.
+template <class T> struct HasFloat : std::false_type {};
+template <> struct HasFloat<double> : std::true_type {};
+template <class... Ts> struct HasFloat<std::tuple<Ts...>> : std::bool_constant<(HasFloat<Ts>::value || ...)> {};
+template <class T> struct HasFloat<List<T>> : HasFloat<T> {};
+template <class T> bool has_zero(const T&) { return false; }
+inline bool has_zero(double x) { return x == 0; }
+template <class... Ts> bool has_zero(const std::tuple<Ts...>& t) { return std::apply([](const auto&... x) { return (has_zero(x) || ...); }, t); }
+template <class T> bool has_zero(const List<T>& l) { for (auto& x : *l.v) if (has_zero((T)x)) return true; return false; }
 template <class... Ts> struct EqDistinct<std::tuple<Ts...>> : std::bool_constant<(EqDistinct<Ts>::value || ...)> {};
 template <class T> struct EqDistinct<List<T>> : EqDistinct<T> {};
 
@@ -2133,8 +2142,10 @@ inline void l_sort(const List<i64>& l, bool rev) {
   if (rev) std::reverse(l.v->begin(), l.v->end());
 }
 template <class T> void l_sort(const List<T>& l, bool rev) {
-  if constexpr (EqDistinct<T>::value) {
-    if (!rev) std::stable_sort(l.v->begin(), l.v->end());
+  bool stable = EqDistinct<T>::value;
+  if constexpr (HasFloat<T>::value) stable = stable || has_zero(l);
+  if (stable) {  // (an explicit comparator: libc++ radix-sorts big arithmetic arrays by bits, -0.0 before 0.0)
+    if (!rev) std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return a < b; });
     else std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
   } else if (!rev) std::sort(l.v->begin(), l.v->end());
   else std::sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
