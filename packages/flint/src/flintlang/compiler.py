@@ -1136,8 +1136,8 @@ class Compiler:
         if c in ("len",):
             if nargs == 1 and isinstance(args[0], ast.Call) and self.canonical(args[0].func) == "range":
                 self.i_iter(args[0])
-            else:
-                A(0)
+            elif kind(A(0)) is None:
+                self.need(n, "the value given to len()")  # e.g. `for w in []: len(w)`
             return mk("int")
         if c == "range":
             for a in args:
