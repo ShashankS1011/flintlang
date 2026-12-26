@@ -30,7 +30,8 @@ the maintainer's review required on every pull request.
 ## Claim an issue before you work on it
 
 To avoid two people building the same thing (as happened with
-[#10](https://github.com/okarin1511/flintlang/pull/10), which duplicated work already in progress):
+[#10](https://github.com/okarin1511/flintlang/pull/10), loop outlining built in parallel with the version
+that landed on `main`, and closed for that reason):
 
 1. Comment on the issue that you want to take it, with a sentence on how you plan to do it.
 2. Wait for the maintainer to **assign** it to you. Only then start; the `claimed` label marks it.
