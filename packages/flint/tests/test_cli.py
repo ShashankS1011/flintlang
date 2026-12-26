@@ -142,6 +142,20 @@ def test_unbound_reads_fail_like_python(tmp_path, src):
     assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]
 
 
+@pytest.mark.parametrize("src", [
+    "for w in []:\n    print(len(w))\nprint(sorted([], key=len), [len(w) for w in []])\n",
+    "xs = [5, 6]\nif len(xs) > 10:\n    print('' in never_set)\nprint(xs)\n",
+    "xs = [5, 6, 7]\ni = 1\ni += 0.5\nif len(xs) > 10:\n    del xs[i]\ndel xs[1]\nprint(xs, i)\n",
+])
+def test_code_only_python_can_type_falls_back_cleanly(tmp_path, src):
+    # Constructs native code cannot type (they could only fail in Python) keep the program in CPython,
+    # with Python's output and no internal-error note from the C++ backend.
+    want = run([], tmp_path, src)
+    got = run(["-m", "flintlang", "run"], tmp_path, src)
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout) == (0, want.stdout)
+    assert "internal error" not in got.stderr
+
+
 def test_loops_of_functions_that_stay_in_python_are_outlined(tmp_path):
     prog = os.path.join(os.path.dirname(__file__), "programs", "outline_loops.py")
     data = open(prog[:-3] + ".in").read()

@@ -635,8 +635,17 @@ class Compiler:
             for t in s.targets:
                 if not isinstance(t, ast.Subscript):
                     raise FlintError(s, "del only removes a list item or dict key in Flint v0")
-                self.ex(t.value)
-                self.ex(t.slice)
+                c = self.ex(t.value)
+                if isinstance(t.slice, ast.Slice):
+                    raise FlintError(s, "del of a slice is not in Flint v0")
+                if kind(c) in ("list", "deque"):
+                    self.want_int(self.ex(t.slice), t)
+                elif kind(c) == "dict":
+                    self.flow(arg(c, 0), self.ex(t.slice), t)
+                else:
+                    self.ex(t.slice)
+                    if kind(c) is None:
+                        self.need(t, "the container being deleted from")
         elif isinstance(s, (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Import, ast.ImportFrom, ast.Nonlocal)):
             pass
         elif isinstance(s, ast.FunctionDef):
@@ -815,6 +824,8 @@ class Compiler:
                     k = kind(ct)
                     if k in ("dict", "set", "list", "deque"):
                         self.flow(arg(ct, 0), prev, n)
+                    elif k is None:
+                        self.need(c, "the value `in` looks into")
                 elif kind(ct) == kind(prev) and kind(ct) in ("dict", "set", "list", "deque"):
                     unify(prev, ct, n)  # [1, 2.0] == [1, 2]: compared as one element type, exactly
                 prev = ct
@@ -1142,6 +1153,8 @@ class Compiler:
         elif self.canonical(k) in ("len", "abs", "str", "int", "float", "str.lower"):
             if el is not None and kind(el) is None:
                 self.need(k, "the items given to the key function")  # sorted([], key=len)
+            if el is not None and self.canonical(k) == "len" and kind(el) in NUMK:
+                raise FlintError(k, f"len() of a {show(el)} is a TypeError in Python")
         else:
             raise FlintError(k, "key= must be a lambda, a top-level def, or len/abs/str/int/float")
 
@@ -1163,6 +1176,8 @@ class Compiler:
                 self.i_iter(args[0])
             elif kind(A(0)) is None:
                 self.need(n, "the value given to len()")  # e.g. `for w in []: len(w)`
+            elif kind(A(0)) in NUMK:
+                raise FlintError(n, f"len() of a {show(A(0))} is a TypeError in Python")
             return mk("int")
         if c == "range":
             for a in args:
