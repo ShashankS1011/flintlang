@@ -2173,8 +2173,9 @@ class Compiler:
             return self.g(a)
         return self.g_aslist(a)
 
-    def g_aslist(self, it):
-        """C++ expression for `it` materialised as a List."""
+    def g_aslist(self, it, want=None):
+        """C++ expression for `it` materialised as a List (of C++ type `want` items, when given: a new list
+        whose inferred item type is wider than what `it` yields, e.g. list(range(3)) that later gets 0.5)."""
         how = self.itk.get(id(it))
         k = kind(self.t(it)) if id(it) in self.nt else None
         if how and how[0] == "value" and k == "list":
@@ -2183,9 +2184,9 @@ class Compiler:
             a = [self.g(x) for x in it.args]
             if len(a) == 1:
                 a = ["(i64)0"] + a
-            return f"l_range<i64>({', '.join(a)})"
+            return f"l_range<{want or 'i64'}>({', '.join(a)})"
         el = self.elem_tv(it)
-        ct = self.ct(el)
+        ct = want or self.ct(el)
         lines = []
 
         def body(o, dd, code, tv):
@@ -2672,8 +2673,8 @@ class Compiler:
             return self.g_aslist(n)
         if c in ("sorted",):
             rev = self.g(kw["reverse"]) if "reverse" in kw else "false"
-            key = self.g_key(kw, self.elem_tv(args[0]))
-            src = self.g_aslist(args[0]) if self.itk.get(id(args[0]), ("",))[0] != "value" else G(0)
+            key = self.g_key(kw, arg(tv, 0))
+            src = self.g_aslist(args[0], self.ct(arg(tv, 0))) if self.itk.get(id(args[0]), ("",))[0] != "value" else G(0)
             return f"l_sorted({src}, {key + ', ' if key else ''}{rev})"
         if c == "list":
             if not args:
@@ -2682,9 +2683,9 @@ class Compiler:
                 return f"{G(0)}.copy()"
             if self.itk.get(id(args[0]), ("",))[0] == "value":
                 return f"to_list({G(0)})"
-            return self.g_aslist(args[0])
+            return self.g_aslist(args[0], self.ct(arg(tv, 0)))
         if c == "reversed":
-            return f"l_reversed({self.g_aslist(args[0])})"
+            return f"l_reversed({self.g_aslist(args[0], self.ct(arg(tv, 0)))})"
         if c == "set":
             if not args:
                 return f"{self.ct(tv)}()"
