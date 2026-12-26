@@ -1,9 +1,23 @@
 # Contributing
 
+Thanks for helping. Three documents are binding for every contribution; please read them first:
+
+- [GOVERNANCE.md](GOVERNANCE.md): the rule (any difference from CPython is a bug), how decisions are
+  made, and what every pull request must meet.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): how we treat each other.
+- [SECURITY.md](SECURITY.md): report vulnerabilities privately, never in a public issue.
+
+**Claim an issue before you start.** Comment on it with how you plan to do it and wait until the
+maintainer assigns it to you (it gets the `claimed` label). Unassigned work that duplicates someone
+else's may be closed. Bugs are filed with the
+[bug report form](https://github.com/okarin1511/flintlang/issues/new?template=bug_report.yml): a
+minimal program and what `python3` and `flint run` each print.
+
 ## Setup
 
 You need macOS with the Xcode command line tools (`clang++`) and [uv](https://docs.astral.sh/uv/).
-Linux is untested; making it work is a welcome contribution.
+Linux support is in review ([#11](https://github.com/okarin1511/flintlang/pull/11)); until it lands,
+macOS is the only platform CI checks.
 
 ```
 make setup    # creates .venv (Python 3.13 by default; PYTHON_VERSION=3.12 make setup to change)
@@ -46,4 +60,11 @@ A new algorithm should add its NetworkX test file to the `test-nx-upstream` targ
 
 ## Pull requests
 
-Keep each pull request to one change, with the tests that cover it. Run `make test` before opening it.
+- One change per pull request, linked to its issue (`Fixes #N`), with the tests that cover it and
+  nothing unrelated.
+- Run `make test` before opening it; CI runs it again and must pass on a branch that is up to date
+  with `main`.
+- A performance change states before/after numbers: the program, the input, the machine, best of N.
+- The pull request template has the checklist. The maintainer reviews every pull request
+  (`.github/CODEOWNERS`), and every review conversation must be resolved before it merges.
+  Merges are squash or rebase, so history stays linear.
