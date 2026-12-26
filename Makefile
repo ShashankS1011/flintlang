@@ -2,7 +2,7 @@
 PY ?= .venv/bin/python
 NX_TESTS = $(shell $(PY) -c "import networkx, os; print(os.path.dirname(networkx.__file__))" 2>/dev/null)/algorithms
 
-.PHONY: setup test test-flint test-nx-flint test-nx-upstream bench-nx
+.PHONY: setup test test-flint test-nx-flint test-nx-upstream bench-nx fuzz
 
 setup:
 	uv venv --allow-existing --python $${PYTHON_VERSION:-3.13} .venv
@@ -22,6 +22,11 @@ test-nx-upstream:
 		algorithms/centrality/tests/test_betweenness_centrality.py algorithms/centrality/tests/test_closeness_centrality.py \
 		algorithms/tests/test_cluster.py algorithms/tests/test_core.py algorithms/components/tests/test_connected.py \
 		algorithms/shortest_paths/tests/test_unweighted.py
+
+# Random programs in the typed subset, run under flint run and python3; any difference is saved,
+# minimized, under packages/flint/tests/fuzz/found/. FUZZ_SECONDS=3600 make fuzz for a longer run.
+fuzz:
+	cd packages/flint/tests/fuzz && $(abspath $(PY)) fuzz.py --seconds $${FUZZ_SECONDS:-600}
 
 bench-nx:
 	$(PY) -W ignore packages/nx-flint/bench/bench.py all
