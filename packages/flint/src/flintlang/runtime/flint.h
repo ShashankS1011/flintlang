@@ -1341,7 +1341,7 @@ template <class D> D dflav(D d, uint8_t f) { d.d->flavor = f; return d; }
 
 // ---------- format specs ("{:>8.2f}", "%5d")
 
-struct Spec { char fill = ' ', align = 0, sign = '-', type = 0; bool zero = false, comma = false; int width = 0, prec = -1; };
+struct Spec { char fill = ' ', align = 0, sign = '-', type = 0, gsep = ','; bool zero = false, comma = false; int width = 0, prec = -1; };
 inline Spec parse_spec(const char* s) {
   Spec p;
   auto isal = [](char c) { return c == '<' || c == '>' || c == '^' || c == '='; };
@@ -1350,16 +1350,17 @@ inline Spec parse_spec(const char* s) {
   if (*s == '+' || *s == '-' || *s == ' ') p.sign = *s++;
   if (*s == '0') { p.zero = true; s++; }
   while (*s >= '0' && *s <= '9') p.width = p.width * 10 + (*s++ - '0');
-  if (*s == ',' || *s == '_') { p.comma = true; s++; }
+  if (*s == ',' || *s == '_') { p.comma = true; p.gsep = *s++; }
   if (*s == '.') { s++; p.prec = 0; while (*s >= '0' && *s <= '9') p.prec = p.prec * 10 + (*s++ - '0'); }
   if (*s) p.type = *s;
   return p;
 }
-inline void group3(std::string& digits) {
+// Digit grouping: "," or "_" every 3 digits; "_" every 4 in hex, octal and binary, as Python does.
+inline void group3(std::string& digits, char sep = ',', int every = 3) {
   size_t start = (digits[0] == '-') ? 1 : 0;
   size_t dot = digits.find('.');
   size_t end = dot == std::string::npos ? digits.size() : dot;
-  for (i64 i = (i64)end - 3; i > (i64)start; i -= 3) digits.insert((size_t)i, ",");
+  for (i64 i = (i64)end - every; i > (i64)start; i -= every) digits.insert((size_t)i, 1, sep);
 }
 inline void pad(std::string& o, std::string body, const Spec& p, char dalign) {
   char a = p.align ? p.align : dalign;
@@ -1409,7 +1410,7 @@ inline void fmt(std::string& o, double x, const char* spec) {
     b = buf;
     if (t == '%') b += '%';
   }
-  if (p.comma) group3(b);
+  if (p.comma) group3(b, p.gsep);
   if (p.sign == '+' && x >= 0) b = "+" + b;
   pad(o, b, p, '>');
 }
@@ -1424,7 +1425,7 @@ inline void fmt(std::string& o, i64 x, const char* spec) {
     b.assign(buf, r.ptr);
     if (p.type == 'X') for (auto& c : b) c = (char)toupper(c);
   } else put(b, x);
-  if (p.comma) group3(b);
+  if (p.comma) group3(b, p.gsep, (p.type == 'x' || p.type == 'X' || p.type == 'o' || p.type == 'b') ? 4 : 3);
   if (p.sign == '+' && x >= 0) b = "+" + b;
   pad(o, b, p, '>');
 }
