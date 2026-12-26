@@ -1,0 +1,41 @@
+name: Feature request
+description: Something Flint or nx-flint should compile, support, or speed up.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Larger changes are agreed here before anyone writes code (see GOVERNANCE.md). If you want to
+        build it yourself, say so below and wait for the issue to be assigned to you.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The code you are running and what is slow, unsupported or falls back to CPython today.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What Flint should do
+      description: Remember the rule: the result must be exactly what CPython (or NetworkX) gives.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Flint compiler (whole program)
+        - Hybrid mode / @jit
+        - nx-flint
+        - Tooling, docs or CI
+    validations:
+      required: true
+  - type: checkboxes
+    id: build
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to implement this (I will wait for the issue to be assigned to me)

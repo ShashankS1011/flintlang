@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flint: Python at native speed</title>
+<meta name="description" content="Flint compiles ordinary Python to native code, and anything it can't compile exactly keeps running in CPython. nx-flint makes NetworkX 6-52x faster with identical results.">
+<meta property="og:title" content="Flint: Python at native speed">
+<meta property="og:description" content="Your Python, at native speed. Same code, same answers. Any difference from what Python prints is a bug.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #eef0ee;
+  --surface: #fbfbf9;
+  --ink: #1b2026;
+  --ink-2: #4a535c;
+  --muted: #6b747c;
+  --rule: #d4d9d9;
+  --rule-strong: #b9c0c2;
+  --spark: #e9a42b;
+  --link: #1f5fbf;
+  --py: #a3abb2;
+  --s1: #2a78d6;
+  --s2: #eb6834;
+  --code-bg: #e4e7e5;
+  --sans: "Schibsted Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --wide: 1120px;
+  --gutter: clamp(16px, 4vw, 40px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #101316;
+    --surface: #171b1f;
+    --ink: #e8eaeb;
+    --ink-2: #b0b8bf;
+    --muted: #8a949c;
+    --rule: #262d34;
+    --rule-strong: #38414a;
+    --spark: #f0b23a;
+    --link: #8db8f7;
+    --py: #4d5761;
+    --s1: #3987e5;
+    --s2: #d95926;
+    --code-bg: #1d2227;
+  }
+  :root:not([data-theme="light"]) .term { background: #0a0c0e; border: 1px solid var(--rule-strong); }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101316; --surface: #171b1f; --ink: #e8eaeb; --ink-2: #b0b8bf; --muted: #8a949c;
+  --rule: #262d34; --rule-strong: #38414a; --spark: #f0b23a; --link: #8db8f7; --py: #4d5761;
+  --s1: #3987e5; --s2: #d95926; --code-bg: #1d2227;
+}
+:root[data-theme="dark"] .term { background: #0a0c0e; border: 1px solid var(--rule-strong); }
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 17px/1.6 var(--sans);
+  font-feature-settings: "ss01";
+}
+a { color: var(--link); text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 3px; }
+code, pre, kbd { font-family: var(--mono); font-size: 0.86em; font-variant-ligatures: none; }
+:not(pre) > code { background: var(--code-bg); padding: 0.08em 0.36em; border-radius: 4px; }
+.wrap { max-width: var(--wide); margin: 0 auto; padding: 0 var(--gutter); }
+.prose { max-width: 66ch; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 16px; top: 12px; background: var(--surface); padding: 6px 10px; z-index: 9; }
+
+/* Header */
+header.top { padding: 22px 0; }
+header.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font-weight: 800; font-size: 22px; letter-spacing: -0.03em; }
+.brand svg { width: 30px; height: 30px; }
+nav.links { display: flex; gap: 22px; font-size: 15px; }
+nav.links a { color: var(--ink-2); text-decoration: none; }
+nav.links a:hover { color: var(--ink); text-decoration: underline; }
+
+/* Hero */
+.hero { padding-top: clamp(40px, 9vw, 104px); padding-bottom: 48px; }
+.hero h1 {
+  margin: 0;
+  font-weight: 800;
+  font-size: clamp(2.5rem, 7.4vw, 5.9rem);
+  line-height: 0.98;
+  letter-spacing: -0.045em;
+  max-width: 13ch;
+  text-wrap: balance;
+}
+.hero h1 .second { display: block; color: var(--muted); }
+.hero .lede { margin: 28px 0 0; font-size: clamp(1.06rem, 1.8vw, 1.25rem); color: var(--ink-2); max-width: 58ch; }
+.hero .lede strong { color: var(--ink); font-weight: 700; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 10px;
+  font-weight: 700; font-size: 16px; text-decoration: none; border: 1px solid var(--rule-strong); color: var(--ink);
+}
+.btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn:hover { text-decoration: none; border-color: var(--ink); }
+
+/* The race */
+.race {
+  margin-top: clamp(40px, 6vw, 72px);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 16px;
+  padding: clamp(20px, 3.4vw, 36px);
+}
+.race-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 24px; align-items: baseline; }
+.race-head h2 { margin: 0; font-size: 1.1rem; font-weight: 700; letter-spacing: -0.01em; }
+.race-head p { margin: 0; color: var(--muted); font-size: 14px; }
+.lane { margin-top: 26px; }
+.lane-top { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+.lane code { background: none; padding: 0; font-size: clamp(12.5px, 1.5vw, 15px); color: var(--ink); overflow-wrap: anywhere; }
+.lane code .kw { color: var(--muted); }
+
+.clock { font-variant-ligatures: none; }
+.clock { font: 600 clamp(18px, 2.6vw, 28px)/1 var(--mono); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.track { margin-top: 10px; height: 14px; border-radius: 4px; background: var(--code-bg); overflow: hidden; }
+.fill { height: 100%; width: var(--w); border-radius: 0 4px 4px 0; transform-origin: left; }
+.lane.py .fill { background: var(--py); }
+.lane.fl .fill { background: var(--spark); min-width: 4px; }
+.race-foot { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--rule); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 24px; font-size: 15px; color: var(--ink-2); }
+.race-foot b { color: var(--ink); }
+.replay { font: inherit; font-size: 14px; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 0.18em; }
+
+/* Sections */
+section.block { padding-top: clamp(56px, 8vw, 104px); }
+section.block h2 { margin: 0 0 14px; font-size: clamp(1.75rem, 3.4vw, 2.5rem); line-height: 1.1; letter-spacing: -0.03em; font-weight: 800; max-width: 22ch; }
+section.block .intro { margin: 0 0 32px; color: var(--ink-2); font-size: 1.06rem; }
+
+/* Chart */
+.chart { background: var(--surface); border: 1px solid var(--rule); border-radius: 16px; padding: clamp(18px, 3vw, 32px); position: relative; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 14px; color: var(--ink-2); margin-bottom: 18px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.plot { position: relative; display: grid; grid-template-columns: minmax(120px, 220px) 1fr; }
+.gridlines { position: absolute; inset: 0 0 22px var(--label-w, 220px); pointer-events: none; }
+.gridlines div { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--rule); }
+.gridlines div:first-child { background: var(--rule-strong); }
+.gridlines span { position: absolute; bottom: -22px; transform: translateX(-50%); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.row { display: contents; }
+.row .name { font: 400 13px/1 var(--mono); color: var(--ink); text-align: right; padding: 0 14px 0 0; display: flex; align-items: center; justify-content: flex-end; min-height: 42px; }
+.row .name small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+.row .bars { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 42px; outline: none; }
+.row .bars:focus-visible { box-shadow: inset 0 0 0 2px var(--link); border-radius: 4px; }
+.bar { height: 12px; border-radius: 0 4px 4px 0; position: relative; width: var(--w); }
+.bar.s1 { background: var(--s1); }
+.bar.s2 { background: var(--s2); }
+.bar em { position: absolute; left: calc(100% + 6px); top: 50%; transform: translateY(-50%); font-style: normal; font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row:hover .name, .row .bars:focus + .x { color: var(--ink); }
+.plot:hover .row:not(:hover) .bar { opacity: 0.45; }
+.axis-pad { height: 26px; grid-column: 1 / -1; }
+.tip {
+  position: absolute; z-index: 3; pointer-events: none; min-width: 240px; max-width: 300px;
+  background: var(--ink); color: var(--bg); border-radius: 10px; padding: 12px 14px; font-size: 13.5px; line-height: 1.45;
+  opacity: 0; transition: opacity 0.12s;
+}
+.tip.on { opacity: 1; }
+.tip b { font-family: var(--mono); font-weight: 600; font-size: 13px; display: block; margin-bottom: 6px; }
+.tip .r { display: grid; grid-template-columns: 12px 1fr auto; gap: 8px; align-items: center; }
+.tip .r i { width: 10px; height: 10px; border-radius: 2px; }
+.tip .r span:last-child { font-variant-numeric: tabular-nums; font-weight: 700; }
+.tip small { display: block; opacity: 0.75; margin-left: 20px; font-variant-numeric: tabular-nums; }
+.chart-note { margin: 22px 0 0; font-size: 14px; color: var(--muted); max-width: 80ch; }
+details.table { margin-top: 18px; font-size: 14px; }
+details.table summary { cursor: pointer; color: var(--link); }
+.scroll { overflow-x: auto; margin-top: 14px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; min-width: 620px; }
+th, td { padding: 7px 10px; border-bottom: 1px solid var(--rule); text-align: right; white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; font-family: var(--mono); font-size: 12.5px; }
+thead th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
+
+/* How it works */
+.modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--rule-strong); }
+.mode { padding: 28px 28px 32px 0; border-bottom: 1px solid var(--rule); }
+.mode:nth-child(2n) { padding-left: 28px; padding-right: 0; border-left: 1px solid var(--rule); }
+.mode h3 { margin: 0 0 8px; font-size: 1.25rem; letter-spacing: -0.015em; }
+.mode p { margin: 0 0 16px; color: var(--ink-2); }
+.mode pre { margin: 0; }
+pre {
+  background: var(--code-bg); border-radius: 10px; padding: 14px 16px; overflow-x: auto;
+  font-size: 13.5px; line-height: 1.6; color: var(--ink);
+}
+pre .c { color: var(--muted); }
+pre .p { color: var(--muted); user-select: none; }
+.mode .num { color: var(--ink); font-weight: 700; white-space: nowrap; }
+
+/* Principle */
+.principle h2 { font-size: clamp(2.1rem, 5.4vw, 4.2rem) !important; max-width: 16ch !important; line-height: 1.02 !important; }
+.diffs { width: 100%; border-collapse: collapse; margin-top: 8px; min-width: 560px; }
+.diffs th, .diffs td { text-align: left; font-family: var(--sans); font-size: 15px; padding: 12px 16px 12px 0; vertical-align: top; white-space: normal; }
+.diffs thead th { font-size: 13.5px; }
+.diffs td:first-child code { white-space: nowrap; }
+.diffs td.old { color: var(--muted); }
+.diffs td.old s { text-decoration-color: var(--rule-strong); }
+.diffs td.now { color: var(--ink); font-weight: 500; }
+.diffs td code { font-size: 13.5px; background: none; padding: 0; }
+
+/* Example */
+.pair { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.pair figure { margin: 0; }
+.pair figcaption { font-size: 14px; color: var(--muted); margin-bottom: 8px; }
+.term { background: #1b2026; color: #e8eaeb; }
+.term .p, .term .c { color: #98a2aa; }
+.term .hl { color: #f0b23a; }
+.term .hl { font-weight: 600; }
+
+/* Quickstart & limits */
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; }
+.steps { margin: 0; padding: 0; list-style: none; counter-reset: s; }
+.steps li { counter-increment: s; display: grid; grid-template-columns: 30px 1fr; gap: 4px 10px; margin-bottom: 18px; }
+.steps li::before { content: counter(s); grid-row: span 2; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--rule-strong); display: grid; place-items: center; font-size: 13px; font-weight: 700; color: var(--ink-2); margin-top: 2px; }
+.steps li p { margin: 0; }
+.steps li pre { margin: 6px 0 0; }
+.limits { margin: 0; padding: 0; list-style: none; }
+.limits li { padding: 14px 0; border-top: 1px solid var(--rule); }
+.limits li:first-child { border-top: 1px solid var(--rule-strong); }
+.limits b { display: block; margin-bottom: 2px; }
+.limits span { color: var(--ink-2); }
+
+footer { margin-top: clamp(72px, 10vw, 128px); border-top: 1px solid var(--rule-strong); padding: 32px 0 48px; color: var(--muted); font-size: 15px; }
+footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; }
+footer nav { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+footer a { color: var(--ink-2); }
+
+@media (max-width: 860px) {
+  .modes, .pair, .two { grid-template-columns: minmax(0, 1fr); }
+  .mode, .mode:nth-child(2n) { padding: 24px 0 28px; border-left: 0; }
+  .two { gap: 8px; }
+}
+@media (max-width: 600px) {
+  body { font-size: 16px; }
+  nav.links { gap: 16px; font-size: 14px; }
+  nav.links .opt { display: none; }
+  .lane-top { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .plot { grid-template-columns: minmax(0, 1fr); }
+  .gridlines { left: 0; }
+  .row .name { justify-content: flex-start; text-align: left; padding: 12px 0 4px; min-height: 0; }
+  .row .bars { min-height: 32px; margin-right: 34px; }
+  .tip { min-width: 0; max-width: calc(100% - 8px); }
+  .diffs, .diffs tbody, .diffs tr, .diffs td { display: block; min-width: 0; }
+  .diffs thead { display: none; }
+  .diffs tr { padding: 14px 0; border-bottom: 1px solid var(--rule); }
+  .diffs td { border: 0; padding: 2px 0; }
+  .diffs td:first-child code { font-size: 14.5px; color: var(--ink); }
+  .diffs td.old::before { content: "Flint used to say "; }
+  .diffs td.now::before { content: "Now "; color: var(--muted); font-weight: 400; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="Flint home">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M6 22 L11 7 L21 4 L27 13 L24 25 L13 28 Z" fill="var(--ink)"/>
+        <path d="M11 7 L21 4 L18 14 Z" fill="var(--muted)"/>
+        <path d="M25 3 l1.4 3.2 3.2 1.4 -3.2 1.4 -1.4 3.2 -1.4 -3.2 -3.2 -1.4 3.2 -1.4 z" fill="var(--spark)"/>
+      </svg>
+      flint
+    </a>
+    <nav class="links" aria-label="Project">
+      <a class="opt" href="#how">How it works</a>
+      <a class="opt" href="#start">Quickstart</a>
+      <a href="https://github.com/okarin1511/flintlang/issues">Issues</a>
+      <a href="https://github.com/okarin1511/flintlang">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<div class="wrap hero">
+  <h1>Your Python, at native speed. <span class="second">Same code, same answers.</span></h1>
+  <p class="lede">Flint compiles ordinary Python to native code through C++, and anything it can't compile exactly
+    keeps running in CPython. No new language, no annotations, and <strong>any difference from what Python prints is a bug.</strong></p>
+  <div class="actions">
+    <a class="btn primary" href="#start">Get started</a>
+    <a class="btn" href="https://github.com/okarin1511/flintlang">Source on GitHub</a>
+  </div>
+
+  <div class="race" aria-labelledby="race-title">
+    <div class="race-head">
+      <h2 id="race-title">closeness_centrality on the astro-ph graph (19k nodes, 198k edges)</h2>
+      <p id="race-speed">Replayed 60 times faster than real time</p>
+    </div>
+    <div class="lane py">
+      <div class="lane-top">
+        <code>nx.closeness_centrality(G)</code>
+        <span class="clock" data-final="423.41" aria-label="423.41 seconds">423.41 s</span>
+      </div>
+      <div class="track"><div class="fill" style="--w:100%"></div></div>
+    </div>
+    <div class="lane fl">
+      <div class="lane-top">
+        <code>nx.closeness_centrality(G, <span class="kw">backend=</span>"flint")</code>
+        <span class="clock" data-final="10.05" aria-label="10.05 seconds">10.05 s</span>
+      </div>
+      <div class="track"><div class="fill" style="--w:2.374%"></div></div>
+    </div>
+    <div class="race-foot">
+      <span><b>42x faster</b>, and the two results are equal with <code>==</code>, not approximately.</span>
+      <button class="replay" type="button" hidden>Replay</button>
+    </div>
+  </div>
+</div>
+
+<section class="block wrap" id="speed" aria-labelledby="speed-h">
+  <h2 id="speed-h">nx-flint makes NetworkX up to 52x faster</h2>
+  <p class="intro prose">nx-flint is a NetworkX backend built on Flint. Its kernels are plain Python that follows NetworkX's
+    algorithms step for step, so results match bit for bit. One argument switches it on:
+    <code>backend="flint"</code>, or <code>nx.config.backend_priority = ["flint"]</code> for every supported call.</p>
+  <div class="chart">
+    <div class="legend" aria-hidden="true">
+      <span><i style="background:var(--s1)"></i>facebook (4k nodes, 88k edges)</span>
+      <span><i style="background:var(--s2)"></i>astro-ph (19k nodes, 198k edges)</span>
+    </div>
+    <div class="plot" id="plot" role="list" aria-label="Speedup of nx-flint over NetworkX, per algorithm and graph"></div>
+    <div class="tip" id="tip" role="status" aria-live="polite"></div>
+    <p class="chart-note">Speedup over NetworkX on real graphs from <a href="https://snap.stanford.edu/data/">SNAP</a>, Apple M-series.
+      Times include converting the graph, every result is checked equal to NetworkX's, and timings vary by about 10% between runs.
+      Reproduce with <code>make bench-nx</code>.</p>
+    <details class="table">
+      <summary>All measured times</summary>
+      <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>algorithm</th><th>facebook: NetworkX</th><th>nx-flint</th><th>speedup</th><th>astro-ph: NetworkX</th><th>nx-flint</th><th>speedup</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      </div>
+    </details>
+  </div>
+</section>
+
+<section class="block wrap" id="how" aria-labelledby="how-h">
+  <h2 id="how-h">How it works</h2>
+  <p class="intro prose">Flint reads your code with Python's own parser and infers types from how values are used.
+    Then it compiles as much as it can prove gives the same result, in one of four ways.</p>
+  <div class="modes">
+    <div class="mode">
+      <h3>Whole programs</h3>
+      <p>A program that fits Flint's typed subset compiles to one native binary, through C++ and clang in about 0.3 s, cached.</p>
+<pre><span class="p">$ </span>flint build app.py -o app
+<span class="p">$ </span>./app</pre>
+    </div>
+    <div class="mode">
+      <h3>Hybrid mode</h3>
+      <p>Every other program runs in CPython, and each function with a loop compiles to a CPython extension on its first call,
+        specialised to the argument types it actually gets.</p>
+<pre><span class="p">$ </span>flint run app.py
+<span class="p">$ </span>FLINT_REPORT=1 flint run app.py
+<span class="c">  # shows what ran natively, and why not</span></pre>
+    </div>
+    <div class="mode">
+      <h3>Loop outlining</h3>
+      <p>One <code>try</code>, class or library call used to keep a whole function in Python. Now its hot loops compile on their own,
+        whenever moving them can't change what the program does.</p>
+<pre><span class="c">flint: main: loop at line 11 (int, int) -&gt; native
+flint: main() -&gt; python: line 6: try/except is not in Flint v0</span></pre>
+    </div>
+    <div class="mode">
+      <h3><code>@jit</code> for libraries</h3>
+      <p>Libraries mark hot functions with <code>@flintlang.jit</code>; that is how nx-flint works. <code>flintlang.freeze(xs)</code> keeps
+        a big read-only argument native between calls: <span class="num">181.3 µs to 51.9 µs</span> per call on the issue's repro.</p>
+<pre>from flintlang import jit, freeze
+
+@jit
+def total(xs: list[int]) -&gt; int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s</pre>
+    </div>
+  </div>
+</section>
+
+<section class="block wrap principle" id="rule" aria-labelledby="rule-h">
+  <h2 id="rule-h">Every difference from Python is a bug.</h2>
+  <p class="intro prose">Not a known issue, not a footnote. When Flint can't do something exactly, it runs that code in CPython.
+    Each of these was found by diffing Flint against <code>python3</code>, and each one now prints what Python prints.</p>
+  <div class="scroll">
+  <table class="diffs">
+    <thead><tr><th>Python</th><th>Flint used to say</th><th>Flint and Python now say</th></tr></thead>
+    <tbody>
+      <tr><td><code>round(2.675, 2)</code></td><td class="old"><s>2.68</s></td><td class="now"><code>2.67</code>, from the exact binary value</td></tr>
+      <tr><td><code>9223372036854775807 + 1</code></td><td class="old"><s>a negative number</s></td><td class="now"><code>9223372036854775808</code>: overflow reruns in CPython</td></tr>
+      <tr><td><code>print({3, 1, 2})</code></td><td class="old"><s>{3, 1, 2}</s></td><td class="now"><code>{1, 2, 3}</code>, from CPython's own set table</td></tr>
+      <tr><td><code>2**53 + 1 == 2.0**53</code></td><td class="old"><s>True</s></td><td class="now"><code>False</code>, compared exactly</td></tr>
+      <tr><td><code>math.sqrt(-1)</code></td><td class="old"><s>nan</s></td><td class="now"><code>ValueError: math domain error</code></td></tr>
+      <tr><td><code>b"abc"[0]</code></td><td class="old"><s>a</s></td><td class="now"><code>97</code>: bytes is its own type</td></tr>
+      <tr><td><code>len("é")</code></td><td class="old"><s>2</s></td><td class="now"><code>1</code>: non-ASCII text stays in CPython</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="block wrap" id="example" aria-labelledby="example-h">
+  <h2 id="example-h">Same file. Same output. Nine times faster.</h2>
+  <p class="intro prose">This program can't compile whole: <code>main()</code> has a <code>try</code>. Flint leaves that in CPython and
+    compiles just the loop. Nothing in the file changes.</p>
+  <div class="pair">
+    <figure>
+      <figcaption>app.py</figcaption>
+<pre>import sys
+
+
+def main():
+    data = sys.stdin.read().split()
+    try:
+        n = int(data[0])
+    except ValueError:
+        n = 10
+    total = 0
+    for i in range(n):
+        total += (i * i + n) % 7
+    print(total)
+
+
+main()</pre>
+    </figure>
+    <figure>
+      <figcaption>Input <code>5000000</code>, Apple M4 Pro, best of 7 wall times</figcaption>
+<pre class="term"><span class="p">$ </span>time python3 app.py &lt; in
+14999998
+<span class="c">real  0.220s</span>
+
+<span class="p">$ </span>time flint run app.py &lt; in
+14999998
+<span class="hl">real  0.024s</span></pre>
+      <p class="chart-note">Python 3.13. The flint time is a warm run; the first run also compiles the loop, which is cached in <code>~/.cache/flint</code>.</p>
+    </figure>
+  </div>
+</section>
+
+<section class="block wrap" id="start" aria-labelledby="start-h">
+  <div class="two">
+    <div>
+      <h2 id="start-h">Quickstart</h2>
+      <p class="intro">macOS with the Xcode command line tools (<code>clang++</code>) and <a href="https://docs.astral.sh/uv/">uv</a>.
+        Linux support is <a href="https://github.com/okarin1511/flintlang/pull/11">in review</a>.</p>
+      <ol class="steps">
+        <li><p>Clone and set up a virtualenv with both packages.</p>
+<pre>git clone https://github.com/okarin1511/flintlang
+cd flintlang &amp;&amp; make setup</pre></li>
+        <li><p>Run your own program. Same arguments, same stdin.</p>
+<pre>.venv/bin/flint run app.py</pre></li>
+        <li><p>Or switch NetworkX over.</p>
+<pre>nx.config.backend_priority = ["flint"]</pre></li>
+        <li><p>Check everything, or reproduce the chart.</p>
+<pre>make test
+make bench-nx</pre></li>
+      </ol>
+    </div>
+    <div>
+      <h2 id="limits-h">Honest limits</h2>
+      <p class="intro">What Flint does not do yet. Each one is either slower than it could be, or tracked as a bug.</p>
+      <ul class="limits">
+        <li><b>A variable that is both int and float</b><span><code>x = 0</code> followed later by <code>x += 0.5</code> makes <code>x</code> a float throughout compiled code, so printing it before that line shows <code>0.0</code> where Python shows <code>0</code>. This is the biggest known difference.</span></li>
+        <li><b>macOS only, for now</b><span>Linux support and a Linux CI matrix are <a href="https://github.com/okarin1511/flintlang/pull/11">in review</a>.</span></li>
+        <li><b>A small native subset</b><span>No classes, exceptions, generators or nested functions in native code. They run in CPython: correct, not faster. Loop outlining still compiles the loops around them.</span></li>
+        <li><b>The first call compiles</b><span>A few seconds per function or kernel, then cached in <code>~/.cache/flint</code>.</span></li>
+        <li><b>nx-flint covers a set of algorithms</b><span>Multigraphs, directed clustering and weight functions are handed back to NetworkX. <code>pagerank</code> is deliberately left out: matching scipy's summation order bit for bit isn't feasible, and approximately equal isn't allowed.</span></li>
+        <li><b>Not on PyPI yet</b><span>Install from source as above.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Flint is open source under Apache-2.0.</span>
+    <nav aria-label="Repository">
+      <a href="https://github.com/okarin1511/flintlang">GitHub</a>
+      <a href="https://github.com/okarin1511/flintlang/issues">Issues</a>
+      <a href="https://github.com/okarin1511/flintlang/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/okarin1511/flintlang/blob/main/GOVERNANCE.md">Governance</a>
+      <a href="https://github.com/okarin1511/flintlang/blob/main/packages/flint/src/flintlang/FLINT.md">Language reference</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+(() => {
+  // Measured by `make bench-nx` (packages/nx-flint/README.md), speedups as that table states them:
+  // [name, note, fb nx s, fb flint s, fb x, astro nx s, astro flint s, astro x]
+  const DATA = [
+    ["closeness_centrality", "", 15.78, 0.403, 39, 423.41, 10.05, 42],
+    ["betweenness_centrality", "k=300", 3.24, 0.095, 34, 21.75, 0.585, 37],
+    ["betweenness_centrality", "k=300, weighted", 14.07, 0.475, 30, 62.40, 1.92, 33],
+    ["clustering", "", 0.95, 0.018, 52, 1.56, 0.058, 27],
+    ["transitivity", "", 0.96, 0.020, 49, 1.58, 0.059, 27],
+    ["square_clustering", "", 1.72, 0.147, 12, 7.06, 0.512, 14],
+    ["triangles", "", 0.17, 0.018, 10, 0.28, 0.050, 6],
+    ["core_number", "", 0.04, 0.007, 6, 0.22, 0.038, 6],
+  ];
+  // Rows measured on one graph only.
+  const EXTRA = [
+    ["closeness_centrality (distance=)", 167.95, 5.85, "29x"],
+    ["all_pairs_shortest_path_length", 11.37, 1.52, "7x"],
+  ];
+  const MAX = 60;
+  
+  const s = v => v + " s";
+  const plot = document.getElementById("plot");
+  const tip = document.getElementById("tip");
+  const grid = document.createElement("div");
+  grid.className = "gridlines";
+  for (let v = 0; v <= MAX; v += 10) {
+    const g = document.createElement("div");
+    g.style.left = (v / MAX * 100) + "%";
+    g.innerHTML = "<span>" + v + "x</span>";
+    grid.appendChild(g);
+  }
+  plot.appendChild(grid);
+  const syncLabel = () => {
+    const first = plot.querySelector(".name");
+    const narrow = matchMedia("(max-width: 600px)").matches;
+    grid.style.left = narrow ? "0px" : first.offsetWidth + "px";
+    grid.style.right = narrow ? "34px" : "0px";
+  };
+  const rows = document.getElementById("rows");
+  DATA.forEach(([name, note, fn, ff, fx, an, af, ax]) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.setAttribute("role", "listitem");
+    const label = name + (note ? " (" + note + ")" : "");
+    row.innerHTML =
+      '<div class="name"><span>' + name + (note ? "<small>" + note + "</small>" : "") + "</span></div>" +
+      '<div class="bars" tabindex="0" aria-label="' + label + ": " + fx + "x faster on facebook, " + ax + 'x faster on astro-ph">' +
+      '<div class="bar s1" style="--w:' + (fx / MAX * 100) + '%"><em>' + fx + "x</em></div>" +
+      '<div class="bar s2" style="--w:' + (ax / MAX * 100) + '%"><em>' + ax + "x</em></div></div>";
+    plot.appendChild(row);
+    const bars = row.querySelector(".bars");
+    const show = () => {
+      tip.innerHTML = "<b>" + label + "</b>" +
+        '<div class="r"><i style="background:var(--s1)"></i><span>facebook</span><span>' + fx + "x</span></div>" +
+        "<small>" + s(fn) + " to " + s(ff) + "</small>" +
+        '<div class="r" style="margin-top:6px"><i style="background:var(--s2)"></i><span>astro-ph</span><span>' + ax + "x</span></div>" +
+        "<small>" + s(an) + " to " + s(af) + "</small>";
+      const c = tip.parentElement.getBoundingClientRect(), r = bars.getBoundingClientRect();
+      tip.classList.add("on");
+      const left = Math.min(r.left - c.left + 24, c.width - tip.offsetWidth - 8);
+      tip.style.left = Math.max(4, left) + "px";
+      tip.style.top = (r.bottom - c.top + 6) + "px";
+    };
+    const hide = () => tip.classList.remove("on");
+    bars.addEventListener("mouseenter", show);
+    bars.addEventListener("focus", show);
+    bars.addEventListener("mouseleave", hide);
+    bars.addEventListener("blur", hide);
+    const tr = document.createElement("tr");
+    tr.innerHTML = "<td>" + label + "</td><td>" + s(fn) + "</td><td>" + s(ff) + "</td><td>" + fx + "x</td><td>" +
+      s(an) + "</td><td>" + s(af) + "</td><td>" + ax + "x</td>";
+    rows.appendChild(tr);
+  });
+  EXTRA.forEach(([label, fn, ff, fx]) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = "<td>" + label + "</td><td>" + s(fn) + "</td><td>" + s(ff) + "</td><td>" + fx + "</td><td>not measured</td><td></td><td></td>";
+    rows.appendChild(tr);
+  });
+  const pad = document.createElement("div");
+  pad.className = "axis-pad";
+  plot.appendChild(pad);
+  syncLabel();
+  addEventListener("resize", syncLabel);
+
+  // The race: both calls replayed at the same speed-up, so the bars and clocks keep the real ratio.
+  const SPEED = 60;
+  const clocks = [...document.querySelectorAll(".race .clock")];
+  const fills = [...document.querySelectorAll(".race .fill")];
+  const replay = document.querySelector(".replay");
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let raf = 0;
+  const run = () => {
+    cancelAnimationFrame(raf);
+    const t0 = performance.now();
+    const tick = now => {
+      const sim = (now - t0) / 1000 * SPEED;
+      let done = true;
+      clocks.forEach((c, i) => {
+        const fin = parseFloat(c.dataset.final);
+        const t = Math.min(sim, fin);
+        if (t < fin) done = false;
+        c.textContent = t.toFixed(2) + " s";
+        fills[i].style.transform = "scaleX(" + (t / fin) + ")";
+      });
+      if (!done) raf = requestAnimationFrame(tick); else replay.hidden = false;
+    };
+    replay.hidden = true;
+    raf = requestAnimationFrame(tick);
+  };
+  if (!reduce) {
+    const io = new IntersectionObserver(es => {
+      if (es.some(e => e.isIntersecting)) { io.disconnect(); run(); }
+    }, { threshold: 0.4 });
+    io.observe(document.querySelector(".race"));
+    replay.addEventListener("click", run);
+  }
+})();
+</script>
+</body>
+</html>

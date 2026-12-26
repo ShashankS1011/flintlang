@@ -39,6 +39,10 @@ def _unsupported(name, args, kwargs):
             return edge_weights(G._pred if G.is_directed() else G._adj, list(G), d, same_type=True)[2]
     if name in ("clustering", "average_clustering", "transitivity") and G.is_directed():
         return "directed graphs are not supported"
+    if name in ("single_source_shortest_path_length", "all_pairs_shortest_path_length"):
+        cutoff = _arg(args, kwargs, 2 if name.startswith("single") else 1, "cutoff")
+        if cutoff is not None and type(cutoff) not in (int, float):
+            return "cutoff must be an int or a float"
     return None
 
 
@@ -137,3 +141,70 @@ class BackendInterface:
                 "Consider using G.remove_edges_from(nx.selfloop_edges(G)).")
         offs, tgts = G.both()
         return dict(zip(G.nodes, kernels.core_number(offs, tgts)))
+
+    @staticmethod
+    def connected_components(G):
+        if G.is_directed():
+            raise nx.NetworkXNotImplemented("not implemented for directed type")
+        return _components(G)
+
+    @staticmethod
+    def number_connected_components(G):
+        if G.is_directed():
+            raise nx.NetworkXNotImplemented("not implemented for directed type")
+        return len(kernels.components(G.offs, G.tgts)) - len(G) - 1 if len(G) else 0
+
+    @staticmethod
+    def single_source_shortest_path_length(G, source, cutoff=None):
+        if source not in G:
+            raise nx.NodeNotFound(f"Source {source} is not in G")
+        return next(_lengths(G, [G.index[source]], cutoff))[1]
+
+    @staticmethod
+    def all_pairs_shortest_path_length(G, cutoff=None):
+        return _all_pairs(G, cutoff)
+
+    @staticmethod
+    def square_clustering(G, nodes=None):
+        single = nodes is not None and nodes in G
+        vs = list(G.nodes) if nodes is None else [nodes] if single else list(G.graph.nbunch_iter(nodes))
+        out = kernels.squares(G.offs, G.tgts, [G.index[v] for v in vs]) if vs else []
+        c = {}
+        for k, v in enumerate(vs):
+            dm1, sq, potential = out[3 * k:3 * k + 3]
+            c[v] = 0 if dm1 <= 0 or potential <= 0 else sq / potential  # networkx stores an int 0
+        return c[nodes] if single else c
+
+
+def _components(G):
+    # networkx builds each component as a set in BFS order; adding the same nodes in the same order
+    # gives a set that iterates (and prints) exactly as networkx's does.
+    if not len(G):
+        return
+    flat = kernels.components(G.offs, G.tgts)
+    n = len(G)
+    starts = flat[n + 1:] + [n]
+    nodes = G.nodes
+    for a, b in zip(starts, starts[1:]):
+        c = {nodes[flat[a]]}
+        for i in range(a + 1, b):
+            c.add(nodes[flat[i]])
+        yield c
+
+
+def _lengths(G, sources, cutoff):
+    flat = kernels.bfs_lengths(G.offs, G.tgts, sources, float("inf") if cutoff is None else float(cutoff))
+    nodes = G.nodes
+    i = 0
+    for s in sources:
+        d = {}
+        while flat[i] >= 0:
+            d[nodes[flat[i]]] = flat[i + 1]
+            i += 2
+        i += 1
+        yield nodes[s], d
+
+
+def _all_pairs(G, cutoff, chunk=64):
+    for a in range(0, len(G), chunk):
+        yield from _lengths(G, list(range(a, min(a + chunk, len(G)))), cutoff)

@@ -1,0 +1,45 @@
+name: Bug report
+description: Flint prints, raises or returns something different from Python, or crashes.
+labels: [bug, needs-repro]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Any observable difference from CPython is a bug. The fastest way to get it fixed is the smallest
+        program that shows it, with what `python3` prints and what `flint run` prints.
+  - type: textarea
+    id: program
+    attributes:
+      label: Minimal program
+      description: As short as you can make it. Include stdin or arguments if it needs them.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: python
+    attributes:
+      label: Output of `python3 program.py`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: flint
+    attributes:
+      label: Output of `flint run program.py`
+      description: If it is about speed or fallbacks, run it with `FLINT_REPORT=1` and include that too.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS and version, `python3 --version`, `clang++ --version` (first line), and the Flint commit.
+      placeholder: macOS 15.2, Python 3.13.1, Apple clang 16.0.0, commit e9b15b6
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: nx-flint calls, the graph you used, what you already tried.

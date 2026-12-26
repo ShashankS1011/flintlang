@@ -1,4 +1,5 @@
 """`flint run` on programs that fail or exit: same exit code and error as CPython, without Flint's own frames."""
+import os
 import subprocess
 import sys
 
@@ -96,7 +97,11 @@ def test_results_past_64_bits_rerun_in_python(tmp_path, expr):
 
 PYTHON_ERRORS = ["1.0 // (n - 1.0)", "1.0 % (n - 1.0)", "1 % (n - 1)", "int('12a' * n)", "pow(2, 3, n - 1)", "1 << -n",
                  "math.factorial(-n)", "math.isqrt(-n)", "float('1.5x' * n)", "int(float('nan') * n)",
-                 "list(range(1, 5, n - 1))", "0.0 ** -n", "10.0 ** (400 * n)", "int('9' * n, 37)", "int('010' * n, 0)"]
+                 "list(range(1, 5, n - 1))", "0.0 ** -n", "10.0 ** (400 * n)", "int('9' * n, 37)", "int('010' * n, 0)",
+                 "max(list(range(n - 1)))", "min([n * 0.5 for _ in range(n - 1)])", "max(x for x in range(n - 1))",
+                 "min(list(range(n - 1)), key=lambda v: -v)", "{'a': n}['b' * n]", "{7: n}[n + 5]",
+                 "{(1, 2): n}[(n, 3)]", "{'k': n}.pop('q' * n)", "f'{n:.2}'", "f'{n:^12.4x}'", "f'{n * 2.5:d}'",
+                 "f'{str(n):d}'", "f'{n == 1:.2}'"]
 
 
 @pytest.mark.parametrize("expr", PYTHON_ERRORS)
@@ -117,3 +122,89 @@ def test_errors_match_python(tmp_path, expr):
                                   "math.pow(10, 400 * n)", "math.acos(2 * n)"])
 def test_math_errors_match_python(tmp_path, expr):
     test_errors_match_python(tmp_path, expr)
+
+
+@pytest.mark.parametrize("src", [
+    "n = 2\nfor i in range(n):\n    print(i)\nprint(after)\nafter = 1\n",
+    "x = 0\nif x > 1:\n    y = 2\nprint(x)\ny += 1\n",
+    "def f(k):\n    if k > 1:\n        r = k\n    return r\n\n\nprint(f(5))\nprint(f(0))\n",
+    "def g():\n    return M * 2\n\n\nprint(g())\nM = 1\n",
+    "total = 0\nfor i in range(3):\n    if i == 2:\n        print(prevv)\n    total += i\nprevv = 1\n",
+])
+def test_unbound_reads_fail_like_python(tmp_path, src):
+    # Native code reads a variable before any assignment reached it: python3's NameError or
+    # UnboundLocalError, after the same output, never a stale zero.
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "prog")], check=True)
+    want = subprocess.run([sys.executable, str(p)], capture_output=True, text=True)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout) and want.returncode == 1
+    assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]
+    # A standalone binary cannot rerun in CPython: it raises the same error itself (without the
+    # "Did you mean" suggestion CPython 3.12+ adds).
+    alone = subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True)
+    assert (alone.returncode, alone.stdout) == (1, want.stdout)
+    assert alone.stderr.splitlines()[-1] == want.stderr.splitlines()[-1].split(". Did you mean")[0]
+
+
+@pytest.mark.parametrize("src", [
+    "for w in []:\n    print(len(w))\nprint(sorted([], key=len), [len(w) for w in []])\n",
+    "xs = [5, 6]\nif len(xs) > 10:\n    print('' in never_set)\nprint(xs)\n",
+    "xs = [5, 6, 7]\ni = 1\ni += 0.5\nif len(xs) > 10:\n    del xs[i]\ndel xs[1]\nprint(xs, i)\n",
+])
+def test_code_only_python_can_type_falls_back_cleanly(tmp_path, src):
+    # Constructs native code cannot type (they could only fail in Python) keep the program in CPython,
+    # with Python's output and no internal-error note from the C++ backend.
+    want = run([], tmp_path, src)
+    got = run(["-m", "flintlang", "run"], tmp_path, src)
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout) == (0, want.stdout)
+    assert "internal error" not in got.stderr
+
+
+def test_loops_of_functions_that_stay_in_python_are_outlined(tmp_path):
+    prog = os.path.join(os.path.dirname(__file__), "programs", "outline_loops.py")
+    data = open(prog[:-3] + ".in").read()
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", prog], input=data, capture_output=True, text=True,
+                         env={**os.environ, "FLINT_REPORT": "1"})
+    report = got.stderr
+    assert "main: loop at line 16 (int, int, int, int) -> native" in report
+    assert "main: loop at line 26 (int, int) -> native" in report
+    assert "main: loop at line 30 (int) -> native, but a call fell back to python (an int outgrew 64 bits)" in report
+    assert "main: loop at line 33 (list[int]) -> python: __flint_main_L33() changes a container it was given" in report
+    assert "loop at line 37" not in report
+
+
+def test_backend_failure_runs_in_python(tmp_path):
+    # If clang rejects the generated C++ (a Flint bug), `flint run` still prints what python3 prints.
+    cxx = tmp_path / "cxx"
+    cxx.write_text('#!/bin/sh\ncase "$*" in *c++-header*) exec clang++ "$@";; esac\necho "rejected" >&2\nexit 1\n')
+    cxx.chmod(0o755)
+    src = "total = 0\nfor i in range(10):\n    total += i\nprint(total)\n"
+    want = run([], tmp_path, src)
+    p = tmp_path / "prog.py"
+    env = {**os.environ, "FLINT_CXX": str(cxx), "FLINT_CACHE": str(tmp_path / "cache")}
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], capture_output=True, text=True, env=env)
+    assert got.returncode == 0 and got.stdout == want.stdout == "45\n"
+    assert "internal error" in got.stderr
+    b = subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "x")],
+                       capture_output=True, text=True, env=env)
+    assert b.returncode == 2 and "rejected" in b.stderr
+
+
+def test_unrunnable_paths_fail_like_python(tmp_path):
+    # A missing file, a directory, a binary file, an unreadable file: python3's own message and exit code.
+    (tmp_path / "adir").mkdir()
+    (tmp_path / "bin.py").write_bytes(b"\x00\x01\xff\xfe")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__main__.py").write_text("print('run as a directory')\n")
+    paths = ["nope.py", "adir", "bin.py", "pkg"]
+    if os.geteuid() != 0:  # root can read anything
+        (tmp_path / "locked.py").write_text("print(1)\n")
+        (tmp_path / "locked.py").chmod(0)
+        paths.append("locked.py")
+    for name in paths:
+        p = str(tmp_path / name)
+        want = subprocess.run([sys.executable, p], capture_output=True, text=True)
+        got = subprocess.run([sys.executable, "-m", "flintlang", "run", p], capture_output=True, text=True)
+        assert (got.returncode, got.stdout, got.stderr) == (want.returncode, want.stdout, want.stderr), name

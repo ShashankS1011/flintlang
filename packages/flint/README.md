@@ -10,7 +10,9 @@ against Python's 12.9x.
 - **Everything else** runs in CPython, with each loop-heavy function compiled natively on its first call
   for the argument types it actually gets (hybrid mode). Anything Flint can't do exactly (an int past
   64 bits, non-ASCII text, a function that changes what it was given) runs in Python, so answers never change.
-- **Libraries** use the same machinery through `@flintlang.jit` (see `packages/nx-flint`).
+- **Libraries** use the same machinery through `@flintlang.jit` (see `packages/nx-flint`). A big
+  read-only argument passed on every call can be wrapped once in `flintlang.freeze(xs)` (an immutable
+  tuple): its native form is built on the first call and reused, instead of converted each time.
 - **Browsers**: `flint build --web` compiles to WebAssembly.
 
 ```

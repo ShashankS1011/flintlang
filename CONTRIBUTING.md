@@ -1,5 +1,18 @@
 # Contributing
 
+Thanks for helping. Three documents are binding for every contribution; please read them first:
+
+- [GOVERNANCE.md](GOVERNANCE.md): the rule (any difference from CPython is a bug), how decisions are
+  made, and what every pull request must meet.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): how we treat each other.
+- [SECURITY.md](SECURITY.md): report vulnerabilities privately, never in a public issue.
+
+**Claim an issue before you start.** Comment on it with how you plan to do it and wait until the
+maintainer assigns it to you (it gets the `claimed` label). Unassigned work that duplicates someone
+else's may be closed. Bugs are filed with the
+[bug report form](https://github.com/okarin1511/flintlang/issues/new?template=bug_report.yml): a
+minimal program and what `python3` and `flint run` each print.
+
 ## Setup
 
 You need macOS or Linux with `clang++` and [uv](https://docs.astral.sh/uv/). On macOS, `clang++`
@@ -34,8 +47,14 @@ NetworkX returns (`==`, not approximately) on a set of varied graphs, and must a
 A new algorithm needs its graphs and calls added to `test_matches_networkx.py`.
 
 **`make test-nx-upstream`**: NetworkX's own test files for the implemented algorithms, run with every
-graph routed to the flint backend (`--backend flint --fallback-to-nx`). It currently reports 185 passed.
+graph routed to the flint backend (`--backend flint --fallback-to-nx`). It currently reports 211 passed.
 A new algorithm should add its NetworkX test file to the `test-nx-upstream` target in the `Makefile`.
+
+**`make fuzz`** (not part of `make test`): a differential fuzzer. It writes random programs in the
+typed subset (numbers, strings, lists, dicts, sets, slicing, comprehensions, formatting, sorting), runs
+each under `flint run` and `python3`, and saves any program whose output, exit code or error differs,
+minimized, in `packages/flint/tests/fuzz/found/`. It runs for 10 minutes (`FUZZ_SECONDS=...` to change
+that). A difference it finds is a bug: fix it and add the minimized program under `tests/programs/`.
 
 ## Adding a NetworkX algorithm
 
@@ -48,4 +67,11 @@ A new algorithm should add its NetworkX test file to the `test-nx-upstream` targ
 
 ## Pull requests
 
-Keep each pull request to one change, with the tests that cover it. Run `make test` before opening it.
+- One change per pull request, linked to its issue (`Fixes #N`), with the tests that cover it and
+  nothing unrelated.
+- Run `make test` before opening it; CI runs it again and must pass on a branch that is up to date
+  with `main`.
+- A performance change states before/after numbers: the program, the input, the machine, best of N.
+- The pull request template has the checklist. The maintainer reviews every pull request
+  (`.github/CODEOWNERS`), and every review conversation must be resolved before it merges.
+  Merges are squash or rebase, so history stays linear.

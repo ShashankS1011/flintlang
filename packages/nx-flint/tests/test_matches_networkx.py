@@ -53,9 +53,19 @@ def outcome(fn):
         return type(e)
 
 
+def ordered(x):
+    """A result with every dict, set and generator turned into a list, so iteration order counts too."""
+    if isinstance(x, dict):
+        return [(k, ordered(v)) for k, v in x.items()]
+    if isinstance(x, (set, list, tuple)) or hasattr(x, "__next__"):
+        return [ordered(v) for v in x]
+    return (type(x), x)
+
+
 def same(name, G, *args, **kw):
     fn = getattr(nx, name)
-    assert outcome(lambda: fn(G, *args, backend="flint", **kw)) == outcome(lambda: fn(G, *args, **kw))
+    got = outcome(lambda: ordered(fn(G, *args, backend="flint", **kw)))
+    assert got == outcome(lambda: ordered(fn(G, *args, **kw)))
 
 
 @pytest.mark.parametrize("G", [*UNDIRECTED.values(), *DIRECTED.values()], ids=[*UNDIRECTED, *DIRECTED])
@@ -78,6 +88,23 @@ def test_clustering(G):
     same("triangles", G, nodes=first)
     same("clustering", G, nodes=list(G)[:5])
     same("average_clustering", G, count_zeros=False)
+
+
+@pytest.mark.parametrize("G", [*UNDIRECTED.values(), *DIRECTED.values(), *TINY.values()],
+                         ids=[*UNDIRECTED, *DIRECTED, *TINY])
+def test_components_and_bfs(G):
+    same("connected_components", G)
+    same("number_connected_components", G)
+    same("all_pairs_shortest_path_length", G)
+    same("all_pairs_shortest_path_length", G, cutoff=2)
+    same("square_clustering", G)
+    if len(G):
+        first = next(iter(G))
+        for cutoff in (None, 0, 1, 2.5, -1):
+            same("single_source_shortest_path_length", G, first, cutoff=cutoff)
+        same("square_clustering", G, nodes=first)
+        same("square_clustering", G, nodes=list(G)[:5])
+    same("single_source_shortest_path_length", G, "not a node")
 
 
 @pytest.mark.parametrize("G", TINY.values(), ids=TINY)
@@ -142,7 +169,7 @@ def test_weights_networkx_rejects_or_we_decline():
 def test_kernels_ran_natively():
     native = {name for (mod, name, sig), how in flintlang.jit_report().items() if how == "native"}
     assert native >= {"betweenness", "closeness", "triangles", "core_number", "betweenness_weighted",
-                      "closeness_weighted"}
+                      "closeness_weighted", "components", "bfs_lengths", "squares"}
 
 
 def test_declines_what_it_cannot_do():

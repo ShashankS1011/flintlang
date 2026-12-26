@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="232" height="72" viewBox="0 0 232 72" role="img" aria-label="Flint">
+  <g transform="translate(4 4) scale(2)">
+    <path d="M6 22 L11 7 L21 4 L27 13 L24 25 L13 28 Z" fill="#e8eaeb"/>
+    <path d="M11 7 L21 4 L18 14 Z" fill="#8a949c"/>
+    <path d="M18 14 L27 13 L24 25 Z" fill="#b0b8bf"/>
+    <path d="M25 3 l1.4 3.2 3.2 1.4 -3.2 1.4 -1.4 3.2 -1.4 -3.2 -3.2 -1.4 3.2 -1.4 z" fill="#f0b23a"/>
+  </g>
+  <text x="80" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="50" font-weight="800" letter-spacing="-2" fill="#e8eaeb">flint</text>
+</svg>

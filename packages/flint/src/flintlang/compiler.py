@@ -90,6 +90,10 @@ def version_hash():
     return _version
 
 
+class BackendError(Exception):
+    """clang rejected generated C++: a Flint bug. `flint run` then runs the program in CPython instead."""
+
+
 class FlintError(Exception):
     def __init__(self, node, msg, fix=None):
         super().__init__(msg)
@@ -140,6 +144,9 @@ def arg(tv, i):
 
 
 NUM = {"bool": 0, "int": 1, "float": 2}
+# "num" is a value that is a bool, an int or a float depending on the moment (`x = 0` then `x += 0.5`).
+# It appears only where such values really meet; the C++ type is Num, a tagged int64/double.
+NUMK = {"bool", "int", "float", "num"}
 PY_MINOR = sys.version_info.minor  # Python behaviour that changed between versions follows this one
 SCALAR = {"int", "float", "bool", "str"}
 
@@ -175,10 +182,9 @@ def unify(a, b, node):
         for x, y in zip(a.t.a, b.t.a):
             unify(x, y, node)
         return
-    if ka in NUM and kb in NUM:
-        if NUM[ka] < NUM[kb]:
-            a, b = b, a
+    if ka in NUMK and kb in NUMK:
         b.parent = a
+        a.t = T("num")  # one place holding two kinds of number: Python keeps each value's own type
         return
     if "py" in (ka, kb):
         raise FlintError(node, f"a Python value meets a Flint {kb if ka == 'py' else ka}",
@@ -379,6 +385,8 @@ class Compiler:
         self.pymods = {}    # local name -> Python module, e.g. np -> numpy
         self.pyfrom = {}    # local name -> (module, attr) from `from numpy import array`
         self.known = {}     # hybrid: module globals that exist in Python but are not passed in -> what they are
+        self.late = False   # inference: values of unknown type may now link with where they flow (see flow)
+        self.cond_only = set()  # id(BoolOp) mixing kinds like str and int: compiled only where a truth value is wanted
 
     # ----- name resolution
 
@@ -471,20 +479,100 @@ class Compiler:
                     unify(fn.ptv[a.arg], self.annot(a.annotation), a)
             if fn.node.returns is not None:
                 unify(fn.ret, self.annot(fn.node.returns), fn.node)
-        for i in range(12):
-            self.final = i == 11
-            self.cur = None
-            for s in self.main_body:
-                self.i_stmt(s)
-            for fn in self.fns.values():
-                if fn.called:
-                    self.cur = fn
-                    defaults = fn.node.args.defaults
-                    for p, d in zip(fn.params[len(fn.params) - len(defaults):], defaults):
-                        unify(fn.ptv[p], self.ex(d), d)
-                    for s in fn.node.body:
-                        self.i_stmt(s)
-            self.cur = None
+        # Passes until nothing changes. A value flowing somewhere before its own type is known waits for a
+        # later pass; only in the late phase does it link the two (see flow), then a final pass checks.
+        for phase in ("normal", "late", "settle"):
+            self.late = phase != "normal"
+            if phase == "settle" and not self.settle_empty():
+                break
+            same = 0
+            for _ in range(40):
+                before = self.snapshot()
+                self.i_pass()
+                same = same + 1 if self.snapshot() == before else 0
+                if same == 2:
+                    break
+        self.final = True
+        self.i_pass()
+
+    def settle_empty(self):
+        """Items of containers that never receive one (`sum([])`, `for w in []`) have no type after inference.
+        No value of that type ever exists, so they become ints (as the C++ already defaults), and inference
+        runs again so that what is computed from them gets its own type (`sum([]) ** 0.5` is a float)."""
+        changed = False
+        seen = set()
+
+        def visit(tv):
+            nonlocal changed
+            r = find(tv)
+            if id(r) in seen or r.t is None:
+                return
+            seen.add(id(r))
+            for a in r.t.a:
+                if kind(a) is None and r.t.k in ("list", "set", "deque", "iter", "dict"):
+                    unify(a, mk("int"), None)
+                    changed = True
+                visit(a)
+        for tv in list(self.nt.values()):
+            visit(tv)
+        return changed
+
+    def i_pass(self):
+        self.cur = None
+        for s in self.main_body:
+            self.i_stmt(s)
+        for fn in self.fns.values():
+            if fn.called:
+                self.cur = fn
+                defaults = fn.node.args.defaults
+                for p, d in zip(fn.params[len(fn.params) - len(defaults):], defaults):
+                    self.flow(fn.ptv[p], self.ex(d), d)
+                for s in fn.node.body:
+                    self.i_stmt(s)
+        self.cur = None
+
+    def snapshot(self):
+        tvs = list(self.nt.values()) + [tv for tv, _ in self.globals.values()]
+        for fn in self.fns.values():
+            tvs += [fn.ret] + list(fn.ptv.values()) + [tv for tv, _ in fn.locals.values()]
+        return [show(tv) for tv in tvs] + [(fn.called, fn.returns_value) for fn in self.fns.values()]
+
+    def flow(self, dst, src, node):
+        """A value of type `src` is stored where `dst` lives (assignment, argument, return, list element...).
+
+        Numbers are values, so `dst` widens to hold them without tying `src` to it: `y = xs[0]` then
+        `y += 0.5` makes y a num and leaves xs a list of ints. Containers are shared, so they unify."""
+        ks, kd = kind(src), kind(dst)
+        if ks is None:
+            if self.late:  # nothing else will tell us its type: the two must be one
+                unify(dst, src, node)
+            return
+        if ks in NUMK or ks in ("str", "bytes"):
+            if kd is None:
+                find(dst).t = T(ks)
+            elif kd in NUMK and ks in NUMK:
+                if kd != ks and kd != "num":
+                    find(dst).t = T("num")
+            elif kd != ks:
+                unify(dst, src, node)  # the type error
+            return
+        if ks == "tuple" and kd in (None, "tuple"):
+            parts = arg_list(src)
+            if kd is None:
+                find(dst).t = T("tuple", *[TV() for _ in parts])
+            if len(arg_list(dst)) == len(parts):
+                for d, s in zip(arg_list(dst), parts):
+                    self.flow(d, s, node)
+                return
+        unify(dst, src, node)
+
+    def want_int(self, tv, node):
+        """Positions Python only accepts an int in (an index, a range bound): never widens the value."""
+        k = kind(tv)
+        if k is None:
+            unify(tv, mk("int"), node)
+        elif k not in ("int", "bool"):
+            raise FlintError(node, f"an int is needed here, not a {show(tv)}")
 
     def infer_with_exports(self, tree, exports):
         orig = Fn.__init__
@@ -560,14 +648,14 @@ class Compiler:
         elif isinstance(s, ast.AnnAssign):
             tv = self.annot(s.annotation)
             if s.value is not None:
-                unify(tv, self.ex(s.value), s)
+                self.flow(tv, self.ex(s.value), s)
             self.i_assign(s.target, tv)
         elif isinstance(s, ast.AugAssign):
             tt = self.ex(s.target)
             vt = self.ex(s.value)
             r = self.binop_type(s, s.op, tt, vt)
             if r is not None:
-                unify(tt, r, s)
+                self.flow(tt, r, s)
         elif isinstance(s, ast.For):
             el = self.i_iter(s.iter)
             if el is not None:
@@ -588,15 +676,24 @@ class Compiler:
                 raise FlintError(s, "return outside a function")
             if s.value is not None:
                 self.cur.returns_value = True
-                unify(self.cur.ret, self.ex(s.value), s)
+                self.flow(self.cur.ret, self.ex(s.value), s)
         elif isinstance(s, ast.Assert):
             self.ex(s.test)
         elif isinstance(s, ast.Delete):
             for t in s.targets:
                 if not isinstance(t, ast.Subscript):
                     raise FlintError(s, "del only removes a list item or dict key in Flint v0")
-                self.ex(t.value)
-                self.ex(t.slice)
+                c = self.ex(t.value)
+                if isinstance(t.slice, ast.Slice):
+                    raise FlintError(s, "del of a slice is not in Flint v0")
+                if kind(c) in ("list", "deque"):
+                    self.want_int(self.ex(t.slice), t)
+                elif kind(c) == "dict":
+                    self.flow(arg(c, 0), self.ex(t.slice), t)
+                else:
+                    self.ex(t.slice)
+                    if kind(c) is None:
+                        self.need(t, "the container being deleted from")
         elif isinstance(s, (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Import, ast.ImportFrom, ast.Nonlocal)):
             pass
         elif isinstance(s, ast.FunctionDef):
@@ -614,7 +711,7 @@ class Compiler:
                 raise FlintError(t, f"cannot assign to {t.id} here")
             self.bind[id(t)] = b[1]
             self.nt[id(t)] = b[0]
-            unify(b[0], v, t)
+            self.flow(b[0], v, t)
         elif isinstance(t, (ast.Tuple, ast.List)):
             k = kind(v)
             if k == "tuple":
@@ -641,15 +738,15 @@ class Compiler:
                     raise FlintError(t, "slice assignment only works on lists", "assign items in a loop; loops are fast")
                 for p in (t.slice.lower, t.slice.upper, t.slice.step):
                     if p is not None:
-                        unify(self.ex(p), mk("int"), p)
+                        self.want_int(self.ex(p), p)
                 unify(c, v, t)
                 return
             if k in ("list", "deque"):
-                unify(self.ex(t.slice), mk("int"), t)
-                unify(arg(c, 0), v, t)
+                self.want_int(self.ex(t.slice), t)
+                self.flow(arg(c, 0), v, t)
             elif k == "dict":
-                unify(arg(c, 0), self.ex(t.slice), t)
-                unify(arg(c, 1), v, t)
+                self.flow(arg(c, 0), self.ex(t.slice), t)
+                self.flow(arg(c, 1), v, t)
             elif k is None:
                 self.ex(t.slice)
                 self.need(t, "the container being assigned into")
@@ -744,6 +841,8 @@ class Compiler:
             if isinstance(n.op, ast.Not):
                 return mk("bool")
             if isinstance(n.op, ast.Invert):
+                if kind(o) in ("float", "num"):
+                    raise FlintError(n, f"~ of a {show(o)} is not in Flint v0")
                 return mk("int") if kind(o) != "py" else o
             if kind(o) == "bool":
                 return mk("int")
@@ -754,11 +853,13 @@ class Compiler:
                 return mk("bool")
             if any(kind(t) is None for t in ts):
                 return None
-            if len({kind(t) for t in ts} - {"bool"}) > 1 or "bool" in {kind(t) for t in ts}:
-                return mk("bool")  # mixed operands: only usable as a condition, like `if s and ok:`
-            r = TV()
+            ks = {kind(t) for t in ts}
+            if not (ks <= NUMK or len(ks) == 1):
+                self.cond_only.add(id(n))
+                return mk("bool")  # `s and n` of a str and an int: only usable as a condition, like `if s and n:`
+            r = TV()  # `a or b` is one of its operands, whichever decides
             for t, v in zip(ts, n.values):
-                unify(r, t, v)
+                self.flow(r, t, v)
             return r
         if isinstance(n, ast.Compare):
             kinds = [kind(self.ex(x)) for x in [n.left] + n.comparators]
@@ -769,17 +870,21 @@ class Compiler:
                 ct = self.ex(c)
                 if isinstance(op, (ast.In, ast.NotIn)):
                     k = kind(ct)
-                    if k == "dict" or k == "set":
-                        unify(arg(ct, 0), prev, n)
-                    elif k in ("list", "deque"):
-                        unify(arg(ct, 0), prev, n)
+                    if k in ("dict", "set", "list", "deque"):
+                        self.flow(arg(ct, 0), prev, n)
+                    elif k is None:
+                        self.need(c, "the value `in` looks into")
+                elif kind(ct) == kind(prev) and kind(ct) in ("dict", "set", "list", "deque"):
+                    unify(prev, ct, n)  # [1, 2.0] == [1, 2]: compared as one element type, exactly
                 prev = ct
             return mk("bool")
         if isinstance(n, ast.IfExp):
             self.ex(n.test)
             a, b = self.ex(n.body), self.ex(n.orelse)
-            unify(a, b, n)
-            return a
+            r = TV()
+            self.flow(r, a, n.body)
+            self.flow(r, b, n.orelse)
+            return r
         if isinstance(n, ast.Call):
             return self.i_call(n)
         if isinstance(n, ast.Subscript):
@@ -791,23 +896,23 @@ class Compiler:
             if isinstance(n.slice, ast.Slice):
                 for p in (n.slice.lower, n.slice.upper, n.slice.step):
                     if p is not None:
-                        unify(self.ex(p), mk("int"), p)
+                        self.want_int(self.ex(p), p)
                 if k in ("list", "str", "bytes"):
                     return c
                 if k is None:
                     return self.need(n, "the value being sliced")
                 raise FlintError(n, f"cannot slice a {show(c)}")
             if k in ("list", "deque"):
-                unify(self.ex(n.slice), mk("int"), n)
+                self.want_int(self.ex(n.slice), n)
                 return arg(c, 0)
             if k == "str":
-                unify(self.ex(n.slice), mk("int"), n)
+                self.want_int(self.ex(n.slice), n)
                 return mk("str")
             if k == "bytes":
-                unify(self.ex(n.slice), mk("int"), n)
+                self.want_int(self.ex(n.slice), n)
                 return mk("int")
             if k == "dict":
-                unify(arg(c, 0), self.ex(n.slice), n)
+                self.flow(arg(c, 0), self.ex(n.slice), n)
                 return arg(c, 1)
             if k == "tuple":
                 i = self.const_int(n.slice)
@@ -824,22 +929,22 @@ class Compiler:
         if isinstance(n, ast.List):
             el = TV()
             for e in n.elts:
-                unify(el, self.ex(e), e)
+                self.flow(el, self.ex(e), e)
             return mk("list", el)
         if isinstance(n, ast.Tuple):
             return mk("tuple", *[self.ex(e) for e in n.elts])
         if isinstance(n, ast.Set):
             el = TV()
             for e in n.elts:
-                unify(el, self.ex(e), e)
+                self.flow(el, self.ex(e), e)
             return mk("set", el)
         if isinstance(n, ast.Dict):
             k, v = TV(), TV()
             for a, b in zip(n.keys, n.values):
                 if a is None:
                     raise FlintError(n, "** in dict literals is not in Flint v0")
-                unify(k, self.ex(a), a)
-                unify(v, self.ex(b), b)
+                self.flow(k, self.ex(a), a)
+                self.flow(v, self.ex(b), b)
             return mk("dict", k, v)
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             return self.i_comp(n)
@@ -889,17 +994,23 @@ class Compiler:
             return None
         if isinstance(op, ast.Mod) and ka == "str":
             return mk("str")
-        if ka in NUM and kb in NUM:
+        if ka in NUMK and kb in NUMK:
             if isinstance(op, ast.Div):
                 return mk("float")
+            if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)) and \
+                    {ka, kb} & {"float", "num"}:
+                raise FlintError(n, f"bit operation on a {ka if ka in ('float', 'num') else kb} is not in Flint v0")
             if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor)) and ka == kb == "bool":
                 return mk("bool")
             if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
                 return mk("int")
+            if "float" in (ka, kb):
+                return mk("float")
+            if "num" in (ka, kb):
+                return mk("num")  # each value's own kind decides at run time
             if isinstance(op, ast.Pow) and (self.const_int(n.right) or 0) < 0:
                 return mk("float")  # int ** negative int is a float
-            w = max(NUM[ka], NUM[kb], 1)
-            return mk("float" if w == 2 else "int")
+            return mk("int")
         if isinstance(op, ast.Add) and ka == kb and ka in ("str", "bytes"):
             return mk(ka)
         if isinstance(op, ast.Mult) and {ka, kb} == {"bytes", "int"}:
@@ -957,7 +1068,7 @@ class Compiler:
             c = self.canonical(it.func)
             if c == "range":
                 for a in it.args:
-                    unify(self.ex(a), mk("int"), a)
+                    self.want_int(self.ex(a), a)
                 self.itk[id(it)] = ("range",)
                 return mk("int")
             if c == "enumerate":
@@ -1004,7 +1115,7 @@ class Compiler:
             elts = arg_list(t)
             r = TV()
             for e in elts:
-                unify(r, e, it)
+                self.flow(r, e, it)
             return r
         if k is None:
             return self.need(it, "the value being looped over")
@@ -1063,11 +1174,11 @@ class Compiler:
         if len(args) > len(fn.params):
             raise FlintError(n, f"{fn.name}() takes {len(fn.params)} arguments")
         for a, p in zip(args, fn.params):
-            unify(fn.ptv[p], self.ex(a), a)
+            self.flow(fn.ptv[p], self.ex(a), a)
         for k, v in kw.items():
             if k not in fn.ptv:
                 raise FlintError(n, f"{fn.name}() has no parameter {k}")
-            unify(fn.ptv[k], self.ex(v), v)
+            self.flow(fn.ptv[k], self.ex(v), v)
         given = len(args) + len(kw)
         if given < len(fn.params) - len(fn.node.args.defaults):
             raise FlintError(n, f"{fn.name}() is missing arguments")
@@ -1086,9 +1197,12 @@ class Compiler:
             fn = self.fns[k.id]
             fn.called = True
             if el is not None:
-                unify(fn.ptv[fn.params[0]], el, k)
+                self.flow(fn.ptv[fn.params[0]], el, k)
         elif self.canonical(k) in ("len", "abs", "str", "int", "float", "str.lower"):
-            pass
+            if el is not None and kind(el) is None:
+                self.need(k, "the items given to the key function")  # sorted([], key=len)
+            if el is not None and self.canonical(k) == "len" and kind(el) in NUMK:
+                raise FlintError(k, f"len() of a {show(el)} is a TypeError in Python")
         else:
             raise FlintError(k, "key= must be a lambda, a top-level def, or len/abs/str/int/float")
 
@@ -1108,26 +1222,24 @@ class Compiler:
         if c in ("len",):
             if nargs == 1 and isinstance(args[0], ast.Call) and self.canonical(args[0].func) == "range":
                 self.i_iter(args[0])
-            else:
-                A(0)
+            elif kind(A(0)) is None:
+                self.need(n, "the value given to len()")  # e.g. `for w in []: len(w)`
+            elif kind(A(0)) in NUMK:
+                raise FlintError(n, f"len() of a {show(A(0))} is a TypeError in Python")
             return mk("int")
         if c == "range":
             for a in args:
-                unify(self.ex(a), mk("int"), a)
+                self.want_int(self.ex(a), a)
             return mk("list", mk("int"))
         if c in ("sorted", "list", "reversed", "set", "tuple", "sum", "min", "max", "any", "all", "iter",
                  "collections.deque", "collections.Counter", "enumerate", "zip"):
             if c in ("min", "max") and nargs >= 2:
                 ts = [A(i) for i in range(nargs)]
-                r = TV()
+                r = TV()  # one of the arguments, with its own type: min(1, 2.5) is the int 1
+                if any(kind(t) is None for t in ts) and not self.final:
+                    return None
                 for t, a in zip(ts, args):
-                    if kind(t) is None:
-                        return None
-                if all(kind(t) in NUM for t in ts):
-                    w = max(NUM[kind(t)] for t in ts)
-                    return mk("float" if w == 2 else "int")
-                for t, a in zip(ts, args):
-                    unify(r, t, a)
+                    self.flow(r, t if kind(t) is not None else mk("int"), a)  # unknown at the end: an int (sum([]))
                 return r
             if nargs == 0:
                 if c in ("list", "collections.deque"):
@@ -1162,9 +1274,16 @@ class Compiler:
             if c == "collections.Counter":
                 return mk("dict", el, mk("int"))
             if c == "sum":
+                ek = "int" if kind(el) == "bool" else kind(el)
                 if nargs > 1:
-                    unify(el, self.ex(args[1]), n)
-                return mk("int") if kind(el) == "bool" else el
+                    sk = "int" if kind(self.ex(args[1])) == "bool" else kind(self.ex(args[1]))
+                    if sk is None or ek not in NUMK or sk not in NUMK:
+                        unify(el, self.ex(args[1]), n)
+                        return el
+                    # A float start makes the sum a float; an int start and float items give a float unless
+                    # there are no items (the native code reruns in CPython then); num anywhere is a num.
+                    return mk("num" if "num" in (ek, sk) else "float" if "float" in (ek, sk) else "int")
+                return mk(ek) if ek in NUMK else el
             if c in ("any", "all"):
                 return mk("bool")
             return el  # min, max
@@ -1215,7 +1334,7 @@ class Compiler:
             A(0)
             return mk("int")
         if c == "chr":
-            unify(A(0), mk("int"), n)
+            self.want_int(A(0), n)
             return mk("str")
         if c == "abs":
             t = A(0)
@@ -1234,7 +1353,7 @@ class Compiler:
             if isinstance(fn, ast.Name) and fn.id in self.fns:
                 f = self.fns[fn.id]
                 f.called = True
-                unify(f.ptv[f.params[0]], el, fn)
+                self.flow(f.ptv[f.params[0]], el, fn)
                 return mk("list", f.ret)
             raise FlintError(n, "map() takes int, float, str, a lambda or a top-level def")
         if c in ("input", "sys.stdin.readline"):
@@ -1274,18 +1393,25 @@ class Compiler:
             t = A(0)
             return None if kind(t) is None else arg(t, 0)
         if c == "divmod":
-            t = "float" if "float" in (kind(A(0)), kind(A(1))) else "int"
+            ks = (kind(A(0)), kind(A(1)))
+            t = "float" if "float" in ks else "num" if "num" in ks else "int"
             return mk("tuple", mk(t), mk(t))
         if c in ("pow",):
             ts = [A(i) for i in range(nargs)]
+            if any(kind(t) == "num" for t in ts):
+                if nargs > 2:
+                    raise FlintError(n, "pow() of three numbers that may be floats is not in Flint v0")
+                return mk("float") if any(kind(t) == "float" for t in ts) else mk("num")
             if nargs == 2 and (self.const_int(args[1]) or 0) < 0:
                 return mk("float")
             return mk("float") if any(kind(t) == "float" for t in ts) else mk("int")
         if c == "round":
             t0 = A(0)
             if nargs > 1:
-                A(1)
-                return mk("int") if kind(t0) == "int" else mk("float")
+                self.want_int(A(1), n)
+                if kind(t0) is None and not self.final:
+                    return None  # (still unknown at the end, it is an int: sum([]) is 0)
+                return mk("int") if kind(t0) in ("int", "bool", None) else mk("num") if kind(t0) == "num" else mk("float")
             return mk("int")
         if c in ("exit", "quit", "sys.exit"):
             if nargs:
@@ -1296,8 +1422,9 @@ class Compiler:
             return mk("none")
         if c in ("heapq.heappush", "heapq.heappushpop", "heapq.heapreplace"):
             h, x = A(0), A(1)
-            unify(h, mk("list", x), n)
-            return mk("none") if c == "heapq.heappush" else x
+            unify(h, mk("list", TV()), n)
+            self.flow(arg(h, 0), x, n)
+            return mk("none") if c == "heapq.heappush" else arg(h, 0)
         if c in ("heapq.heappop",):
             h = A(0)
             return None if kind(h) is None else arg(h, 0)
@@ -1309,12 +1436,17 @@ class Compiler:
             A(1)
             return mk("int")
         if c == "bisect.insort":
-            unify(A(0), mk("list", A(1)), n)
+            unify(A(0), mk("list", TV()), n)
+            self.flow(arg(A(0), 0), A(1), n)
             return mk("none")
         if c.startswith("math."):
             fname = c[5:]
             ts = [A(i) for i in range(nargs)]
-            if fname in ("floor", "ceil", "isqrt", "gcd", "lcm", "comb", "factorial"):
+            if fname in ("isqrt", "gcd", "lcm", "comb", "factorial"):
+                for t, a in zip(ts, args):
+                    self.want_int(t, a)
+                return mk("int")
+            if fname in ("floor", "ceil"):
                 return mk("int")
             if fname in MATH_FLOAT:
                 return mk("float")
@@ -1328,11 +1460,11 @@ class Compiler:
         if k == "list":
             el = arg(recv, 0)
             if m == "append":
-                unify(el, A(0), n)
+                self.flow(el, A(0), n)
                 return mk("none")
             if m == "pop":
                 if args:
-                    unify(A(0), mk("int"), n)
+                    self.want_int(A(0), n)
                 return el
             if m == "extend":
                 o = self.i_iter(args[0])
@@ -1340,8 +1472,8 @@ class Compiler:
                     unify(el, o, n)
                 return mk("none")
             if m == "insert":
-                A(0)
-                unify(el, A(1), n)
+                self.want_int(A(0), n)
+                self.flow(el, A(1), n)
                 return mk("none")
             if m == "sort":
                 self.i_key(kw, el)
@@ -1351,10 +1483,10 @@ class Compiler:
             if m == "copy":
                 return recv
             if m in ("index", "count"):
-                unify(el, A(0), n)
+                self.flow(el, A(0), n)
                 return mk("int")
             if m == "remove":
-                unify(el, A(0), n)
+                self.flow(el, A(0), n)
                 return mk("none")
         if k == "str":
             for i in range(len(args)):
@@ -1376,6 +1508,8 @@ class Compiler:
                 return mk("tuple", mk("str"), mk("str"), mk("str"))
             if m == "join":
                 el = self.i_iter(args[0])
+                if el is not None and kind(el) is None:
+                    unify(el, mk("str"), n)  # "".join([]): only strs can be joined
                 if el is not None and kind(el) not in (None, "str"):
                     raise FlintError(n, "str.join needs strings", "convert first: ' '.join(map(str, xs))")
                 return mk("str")
@@ -1392,6 +1526,8 @@ class Compiler:
                 return mk("str")
             if m == "join":
                 el = self.i_iter(args[0])
+                if el is not None and kind(el) is None:
+                    unify(el, mk("bytes"), n)
                 if el is not None and kind(el) not in (None, "bytes"):
                     raise FlintError(n, "bytes.join needs bytes")
                 return mk("bytes")
@@ -1409,19 +1545,24 @@ class Compiler:
         if k == "dict":
             kt, vt = arg(recv, 0), arg(recv, 1)
             if m == "get":
-                unify(kt, A(0), n)
+                self.flow(kt, A(0), n)
                 if len(args) < 2:
                     raise FlintError(n, "dict.get needs a default in Flint v0", "write d.get(k, 0)")
-                unify(vt, A(1), n)
-                return vt
+                r = TV()  # a value from the dict, or the default with its own type
+                self.flow(r, vt, n)
+                self.flow(r, A(1), n)
+                return r
             if m == "setdefault":
-                unify(kt, A(0), n)
-                unify(vt, A(1), n)
+                self.flow(kt, A(0), n)
+                self.flow(vt, A(1), n)
                 return vt
             if m == "pop":
-                unify(kt, A(0), n)
+                self.flow(kt, A(0), n)
                 if len(args) > 1:
-                    unify(vt, A(1), n)
+                    r = TV()
+                    self.flow(r, vt, n)
+                    self.flow(r, A(1), n)
+                    return r
                 return vt
             if m == "items":
                 return mk("list", mk("tuple", kt, vt))
@@ -1443,7 +1584,7 @@ class Compiler:
         if k == "set":
             el = arg(recv, 0)
             if m in ("add", "discard", "remove"):
-                unify(el, A(0), n)
+                self.flow(el, A(0), n)
                 return mk("none")
             if m in SET_METHODS:
                 if m in ("symmetric_difference", "symmetric_difference_update", "issubset", "issuperset",
@@ -1464,7 +1605,7 @@ class Compiler:
         if k == "deque":
             el = arg(recv, 0)
             if m in ("append", "appendleft"):
-                unify(el, A(0), n)
+                self.flow(el, A(0), n)
                 return mk("none")
             if m in ("popleft", "pop"):
                 return el
@@ -1523,6 +1664,8 @@ class Compiler:
             return "i64"
         if k == "float":
             return "double"
+        if k == "num":
+            return "Num"
         if k == "bool":
             return "bool"
         if k == "str":
@@ -1605,8 +1748,120 @@ class Compiler:
                 walk(fn.name, fn.node.body)
         return ok - bad - {None}
 
+    def find_unbound(self):
+        """Reads of a variable that some path reaches before any assignment to it (Python raises NameError
+        or UnboundLocalError there). Only these variables get a 'bound' flag, checked at those reads.
+
+        Sets self.ub_reads (ids of the Name nodes to check) and self.ub_vars ((scope, C++ name) pairs:
+        scope None for globals, else the function's name)."""
+        self.ub_reads, self.ub_vars = set(), set()
+        fn_names = set(self.fns)
+
+        def walk(stmts, local, scope, calls):
+            def ex(e, da, shadow):
+                if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Load):
+                    if e.id in shadow:
+                        return
+                    if e.id in local and e.id not in da:
+                        self.ub_reads.add(id(e))
+                        self.ub_vars.add((scope, self.bind.get(id(e))))
+                    if calls is not None and e.id in fn_names:
+                        calls.append(frozenset(da))  # a user function may run here
+                    return
+                if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                    sh = set(shadow)
+                    for g in e.generators:
+                        ex(g.iter, da, sh)
+                        sh |= target_names(g.target)
+                        for c in g.ifs:
+                            ex(c, da, sh)
+                    for part in ((e.key, e.value) if isinstance(e, ast.DictComp) else (e.elt,)):
+                        ex(part, da, sh)
+                    return
+                if isinstance(e, ast.Lambda):
+                    ex(e.body, da, shadow | {a.arg for a in e.args.args})
+                    return
+                for c in ast.iter_child_nodes(e):
+                    ex(c, da, shadow)
+
+            def store(t, da):  # an assignment target: subscripts read their parts, names become bound
+                if isinstance(t, (ast.Tuple, ast.List)):
+                    for x in t.elts:
+                        store(x, da)
+                elif isinstance(t, ast.Name):
+                    da.add(t.id)
+                else:
+                    ex(t, da, set())
+
+            def block(ss, da):
+                for s in ss:
+                    da = stmt(s, da)
+                return da
+
+            def stmt(s, da):
+                da = set(da)
+                if isinstance(s, ast.Assign):
+                    ex(s.value, da, set())
+                    for t in s.targets:
+                        store(t, da)
+                elif isinstance(s, ast.AugAssign):
+                    ex(s.value, da, set())
+                    if isinstance(s.target, ast.Name):
+                        if s.target.id in local and s.target.id not in da:
+                            self.ub_reads.add(id(s.target))
+                            self.ub_vars.add((scope, self.bind.get(id(s.target))))
+                    store(s.target, da)
+                elif isinstance(s, ast.AnnAssign):
+                    if s.value is not None:
+                        ex(s.value, da, set())
+                        store(s.target, da)
+                elif isinstance(s, ast.If):
+                    ex(s.test, da, set())
+                    return block(s.body, da) & block(s.orelse, da)
+                elif isinstance(s, ast.While):
+                    ex(s.test, da, set())
+                    block(s.body, da)
+                    block(s.orelse, da)
+                elif isinstance(s, ast.For):
+                    ex(s.iter, da, set())
+                    inner = set(da)
+                    store(s.target, inner)
+                    block(s.body, inner)
+                    block(s.orelse, da)
+                elif isinstance(s, ast.With):
+                    for item in s.items:
+                        ex(item.context_expr, da, set())
+                        if item.optional_vars is not None:
+                            store(item.optional_vars, da)
+                    return block(s.body, da)
+                elif not isinstance(s, (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+                    ex(s, da, set())
+                return da
+            block(stmts, set())
+
+        calls = []
+        walk(self.main_body, set(self.globals), None, calls)
+        safe = frozenset.intersection(*calls) if calls else frozenset(self.globals)  # bound wherever a function may run
+        for fn in self.fns.values():
+            if not fn.called:
+                continue
+            local = {n for n in fn.locals if n not in fn.params}
+            walk(fn.node.body, local, fn.name, None)
+            for x in ast.walk(fn.node):  # globals the function reads
+                if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and x.id not in fn.locals \
+                        and x.id in self.globals and x.id not in safe and self.bind.get(id(x), "").startswith("gv_"):
+                    self.ub_reads.add(id(x))
+                    self.ub_vars.add((None, self.bind[id(x)]))
+        self.ub_vars.discard((None, None))
+
+    def ub_flag(self, cname):
+        """The 'bound' flag of a variable that may be read before it is assigned, or None."""
+        scope = None if cname.startswith("gv_") else (self.cur.name if self.cur else None)
+        return f"ub_{cname}" if (scope, cname) in self.ub_vars else None
+
     def generate(self):
         self.counters = self.find_counters()
+        self.find_unbound()
         out = ["// generated by flintc", ""]
         for local, mod in self.pymods.items():
             out.append(f'static Py& pm_{local}() {{ static Py* m = new Py(py_import("{mod}")); return *m; }}')
@@ -1616,6 +1871,8 @@ class Compiler:
             if kind(tv) == "none":
                 continue
             out.append(f"static {self.ct(tv)} {cname};")
+            if (None, cname) in self.ub_vars:
+                out.append(f"static bool ub_{cname} = false;")
         out.append("")
         called = [fn for fn in self.fns.values() if fn.called]
         for fn in called:
@@ -1627,6 +1884,8 @@ class Compiler:
             for name, (tv, cname) in fn.locals.items():
                 if name not in fn.params and kind(tv) != "none":
                     out.append(f"  {self.ct(tv)} {cname}{{}};")
+                    if (fn.name, cname) in self.ub_vars:
+                        out.append(f"  bool ub_{cname} = false;")
             self.g_block(fn.node.body, out, 1)
             out.append("}")
             out.append("")
@@ -1650,6 +1909,7 @@ class Compiler:
             out.append("#endif")
             out.append("")
         out.append("void flint_main() {")
+        out.append(f"  g_py_minor = {PY_MINOR};")
         self.g_block(self.main_body, out, 1)
         out.append("}")
         out.append("")
@@ -1813,6 +2073,8 @@ class Compiler:
         ind = "  " * d
         if isinstance(t, ast.Name):
             out.append(f"{ind}{self.bind[id(t)]} = {code};")
+            if self.ub_flag(self.bind[id(t)]):
+                out.append(f"{ind}{self.ub_flag(self.bind[id(t)])} = true;")
         elif isinstance(t, ast.Attribute):
             out.append(f'{ind}py_setattr({self.g(t.value)}, "{t.attr}", {code});')
         elif isinstance(t, ast.Subscript) and kind(self.t(t.value)) == "py":
@@ -1841,14 +2103,28 @@ class Compiler:
         v = self.g(s.value)
         if isinstance(s.target, ast.Name):
             lhs, pre = self.bind[id(s.target)], ""
+            if id(s.target) in self.ub_reads:
+                out.append(f'{ind}if (!ub_{lhs}) unbound("{s.target.id}", {"false" if lhs.startswith("gv_") else "true"});')
         else:
             ref = self.fresh("_r")
-            pre = f"auto& {ref} = {self.g(s.target.value)}[{self.g(s.target.slice)}]; "
+            how = ".aug({})" if kind(self.t(s.target.value)) == "dict" else "[{}]"  # d[k] += v reads d[k] first
+            pre = f"auto& {ref} = {self.g(s.target.value)}{how.format(self.g(s.target.slice))}; "
             lhs = ref
         op = s.op
         simple = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
                   ast.LShift: "<<", ast.RShift: ">>"}
-        if tk == "str" and isinstance(op, ast.Add):
+        if kind(self.t(s.value)) == "num" and tk == "float":
+            v = f"(double)({v})"
+        if tk == "num":
+            fn = {ast.Add: "n_add", ast.Sub: "n_sub", ast.Mult: "n_mul", ast.Div: "n_div",
+                  ast.FloorDiv: "n_fdiv", ast.Mod: "n_mod", ast.Pow: "n_pow"}.get(type(op))
+            if fn is None:
+                raise FlintError(s, "this augmented assignment on a number that may be a float is not in Flint v0")
+            if kind(self.t(s.value)) == "float" and type(op) in simple:  # num op float is float op float
+                body = f"{lhs} = Num((double)({lhs}) {simple[type(op)]} ({v}));"
+            else:
+                body = f"{lhs} = Num({fn}(Num({lhs}), Num({v})));"
+        elif tk == "str" and isinstance(op, ast.Add):
             body = f"{lhs} = s_add({lhs}, {v});"
         elif tk == "bytes" and isinstance(op, ast.Add):
             body = f"{lhs} = Bytes(s_add({lhs}, {v}));"
@@ -2033,12 +2309,15 @@ class Compiler:
         elif k == "tuple":
             elts = arg_list(t)
             el = self.ct(elts[0]) if elts else "i64"
-            if any(self.ct(e) != el for e in elts):
+            etv = elts[0] if elts else mk("int")
+            if any(self.ct(e) != el for e in elts) and all(kind(e) in NUMK for e in elts):
+                el, etv = "Num", mk("num")  # (1, 2.5): each item keeps its own type
+            elif any(self.ct(e) != el for e in elts):
                 raise FlintError(it, "looping over a tuple of mixed types is not in Flint v0")
             lst = self.fresh("_l")
             out.append(f"{ind}List<{el}> {lst}{{{', '.join(f'std::get<{j}>({tmp})' for j in range(len(elts)))}}};")
             out.append(f"{ind}for (i64 {i} = 0; {i} < len({lst}); {i}++) {{")
-            body(out, d + 1, f"({el}){lst}[{i}]", elts[0] if elts else mk("int"))
+            body(out, d + 1, f"({el}){lst}[{i}]", etv)
         elif k == "iter":
             out.append(f"{ind}while ({tmp}.i < len({tmp}.l)) {{")
             body(out, d + 1, f"{tmp}.next()", arg(t, 0))
@@ -2087,8 +2366,12 @@ class Compiler:
             if how[0] == "items":
                 return mk("tuple", arg(dt, 0), arg(dt, 1))
             return arg(dt, 0 if how[0] == "keys" else 1)
-        if how and how[0] in ("enumerate", "zip"):
+        if how and how[0] in ("enumerate", "zip") and id(it) in self.nt:
             return arg(self.t(it), 0)
+        if how and how[0] == "enumerate":  # list(enumerate(xs)): the call itself was only looped over
+            return mk("tuple", mk("int"), self.elem_tv(it.args[0]))
+        if how and how[0] == "zip":
+            return mk("tuple", *[self.elem_tv(a) for a in it.args])
         if how and how[0] == "reversed":
             return self.elem_tv(it.args[0])
         t = self.t(it)
@@ -2107,8 +2390,9 @@ class Compiler:
             return self.g(a)
         return self.g_aslist(a)
 
-    def g_aslist(self, it):
-        """C++ expression for `it` materialised as a List."""
+    def g_aslist(self, it, want=None):
+        """C++ expression for `it` materialised as a List (of C++ type `want` items, when given: a new list
+        whose inferred item type is wider than what `it` yields, e.g. list(range(3)) that later gets 0.5)."""
         how = self.itk.get(id(it))
         k = kind(self.t(it)) if id(it) in self.nt else None
         if how and how[0] == "value" and k == "list":
@@ -2117,9 +2401,9 @@ class Compiler:
             a = [self.g(x) for x in it.args]
             if len(a) == 1:
                 a = ["(i64)0"] + a
-            return f"l_range<i64>({', '.join(a)})"
+            return f"l_range<{want or 'i64'}>({', '.join(a)})"
         el = self.elem_tv(it)
-        ct = self.ct(el)
+        ct = want or self.ct(el)
         lines = []
 
         def body(o, dd, code, tv):
@@ -2130,6 +2414,9 @@ class Compiler:
     # ----- codegen: expressions
 
     def truth(self, n):
+        if isinstance(n, ast.BoolOp):  # `a or b` is true exactly when one of them is, whatever it evaluates to
+            j = " && " if isinstance(n.op, ast.And) else " || "
+            return "(" + j.join(self.truth(v) for v in n.values) + ")"
         if kind(self.t(n)) == "bool":
             return self.g(n)
         return f"truthy({self.g(n)})"
@@ -2141,6 +2428,8 @@ class Compiler:
             if isinstance(v, bool):
                 return "true" if v else "false"
             if isinstance(v, int):
+                if kind(tv) == "num":
+                    return f"Num((i64){v})" if v != -2**63 else "Num(INT64_MIN)"
                 if kind(tv) == "float":
                     return f"{float(v)!r}"
                 if v == -2**63:
@@ -2148,7 +2437,8 @@ class Compiler:
                 return f"(i64){v}"
             if isinstance(v, float):
                 r = repr(v)
-                return {"inf": "INFINITY", "-inf": "(-INFINITY)", "nan": "NAN"}.get(r, r)
+                r = {"inf": "INFINITY", "-inf": "(-INFINITY)", "nan": "NAN"}.get(r, r)
+                return f"Num({r})" if kind(tv) == "num" else r
             if isinstance(v, bytes):
                 return "Bytes" + cstr(v)[3:]
             if isinstance(v, str):
@@ -2158,6 +2448,9 @@ class Compiler:
             if n.id == "__name__":
                 return cstr("__main__")
             if id(n) in self.bind:
+                if id(n) in self.ub_reads and self.ub_flag(self.bind[id(n)]):
+                    c = self.bind[id(n)]
+                    return f'(ub_{c} || unbound("{n.id}", {"false" if c.startswith("gv_") else "true"}), {c})'
                 return self.bind[id(n)]
             return self.g_const_name(self.canonical(n), n)
         if isinstance(n, ast.Attribute):
@@ -2172,6 +2465,8 @@ class Compiler:
                 return f"(!{self.truth(n.operand)})"
             if isinstance(n.op, ast.USub) and kind(self.t(n.operand)) == "py":
                 return f"py_neg({o})"
+            if kind(self.t(n.operand)) == "num" and isinstance(n.op, (ast.USub, ast.UAdd)):
+                return f"{'n_neg' if isinstance(n.op, ast.USub) else 'n_pos'}(Num({o}))"
             if isinstance(n.op, ast.USub):
                 if kind(self.t(n.operand)) == "bool":
                     return f"(-(i64){o})"
@@ -2182,6 +2477,8 @@ class Compiler:
                 return o
             return f"(~{o})"
         if isinstance(n, ast.BoolOp):
+            if id(n) in self.cond_only:
+                raise FlintError(n, "this and/or mixes kinds of value; Flint v0 compiles it only as a condition")
             if kind(tv) == "bool":
                 j = " && " if isinstance(n.op, ast.And) else " || "
                 return "(" + j.join(self.truth(v) for v in n.values) + ")"
@@ -2231,7 +2528,8 @@ class Compiler:
             if k == "bytes":
                 return f"s_ord_at({c}, {self.g(n.slice)})"
             if k in ("list", "deque", "dict"):
-                return f"(({self.ct(tv)}){c}[{self.g(n.slice)}])" if kind(tv) == "bool" else f"{c}[{self.g(n.slice)}]"
+                at = f"{c}.at({self.g(n.slice)})" if k == "dict" else f"{c}[{self.g(n.slice)}]"  # a read: see Dict::at
+                return f"(({self.ct(tv)}){at})" if kind(tv) == "bool" else at
         if isinstance(n, ast.List):
             return f"{self.ct(tv)}{{{', '.join(self.g(e) for e in n.elts)}}}"
         if isinstance(n, ast.Set):
@@ -2309,6 +2607,14 @@ class Compiler:
         if ka == "set":
             fn = {ast.BitOr: "s_union", ast.BitAnd: "s_inter", ast.Sub: "s_diff", ast.BitXor: "s_symdiff"}[type(op)]
             return f"{fn}({a}, {b})"
+        if "num" in (ka, kb):
+            if "float" in (ka, kb):  # a float is involved, so the result is a float: as float op float
+                a, b = (f"(double)({x})" if k == "num" else x for x, k in ((a, ka), (b, kb)))
+                ka = kb = "float"
+            else:
+                fn = {ast.Add: "n_add", ast.Sub: "n_sub", ast.Mult: "n_mul", ast.Div: "n_div",
+                      ast.FloorDiv: "n_fdiv", ast.Mod: "n_mod", ast.Pow: "n_pow"}[type(op)]
+                return f"{fn}(Num({a}), Num({b}))"
         wide = "double" if "float" in (ka, kb) else "i64"
         d = self.const_int(n.right)
         if wide == "i64" and d is not None and d > 0 and isinstance(op, (ast.FloorDiv, ast.Mod)):
@@ -2397,6 +2703,8 @@ class Compiler:
         if isinstance(op, (ast.In, ast.NotIn)):
             how = self.itk.get(id(r))
             if isinstance(r, ast.Call) and self.canonical(r.func) == "range":
+                if kind(self.t(l)) not in ("int", "bool"):
+                    raise FlintError(l, f"`in range(...)` of a {show(self.t(l))} is not in Flint v0")
                 args = [self.g(x) for x in r.args]
                 lo, hi = ("0", args[0]) if len(args) == 1 else (args[0], args[1])
                 code = f"([&]() {{ i64 _v = {a}; return _v >= {lo} && _v < {hi}; }}())"
@@ -2407,6 +2715,8 @@ class Compiler:
             raise FlintError(l, "is / is not are not in Flint v0", "compare with == or check a length")
         ops = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
         kl, kr = kind(self.t(l)), kind(self.t(r))
+        if "num" in (kl, kr) and kl in NUMK and kr in NUMK and type(op) in ops:
+            return f"(Num({a}) {ops[type(op)]} Num({b}))"  # exact, whatever each one holds
         if {kl, kr} == {"bytes", "str"}:
             if isinstance(op, (ast.Eq, ast.NotEq)):  # never equal in Python
                 return f"((void)({a}), (void)({b}), {'false' if isinstance(op, ast.Eq) else 'true'})"
@@ -2531,7 +2841,7 @@ class Compiler:
         return {"len": f"[&](const {ect}& _a) {{ return len(_a); }}",
                 "abs": f"[&](const {ect}& _a) {{ return iabs(_a); }}",
                 "str": f"[&](const {ect}& _a) {{ return to_str(_a); }}",
-                "int": f"[&](const {ect}& _a) {{ return (i64)_a; }}",
+                "int": f"[&](const {ect}& _a) {{ return f2i(_a); }}",
                 "float": f"[&](const {ect}& _a) {{ return (double)_a; }}",
                 "str.lower": f"[&](const {ect}& _a) {{ return s_lower(_a); }}"}[c]
 
@@ -2624,8 +2934,8 @@ class Compiler:
             return self.g_aslist(n)
         if c in ("sorted",):
             rev = self.g(kw["reverse"]) if "reverse" in kw else "false"
-            key = self.g_key(kw, self.elem_tv(args[0]))
-            src = self.g_aslist(args[0]) if self.itk.get(id(args[0]), ("",))[0] != "value" else G(0)
+            key = self.g_key(kw, arg(tv, 0))
+            src = self.g_aslist(args[0], self.ct(arg(tv, 0))) if self.itk.get(id(args[0]), ("",))[0] != "value" else G(0)
             return f"l_sorted({src}, {key + ', ' if key else ''}{rev})"
         if c == "list":
             if not args:
@@ -2634,16 +2944,16 @@ class Compiler:
                 return f"{G(0)}.copy()"
             if self.itk.get(id(args[0]), ("",))[0] == "value":
                 return f"to_list({G(0)})"
-            return self.g_aslist(args[0])
+            return self.g_aslist(args[0], self.ct(arg(tv, 0)))
         if c == "reversed":
-            return f"l_reversed({self.g_aslist(args[0])})"
+            return f"l_reversed({self.g_aslist(args[0], self.ct(arg(tv, 0)))})"
         if c == "set":
             if not args:
                 return f"{self.ct(tv)}()"
             return f"set_from({self.g_setarg(args[0])})"
         if c == "collections.Counter":
             if not args:
-                return f"{self.ct(tv)}()"
+                return f"dflav({self.ct(tv)}(), D_COUNTER)"
             if kind(self.t(args[0])) == "str" and self.itk.get(id(args[0]), ("",))[0] == "value":
                 return f"counter_from({G(0)})"
             return f"counter_from({self.g_aslist(args[0])})"
@@ -2652,7 +2962,9 @@ class Compiler:
                 return f"{self.ct(tv)}()"
             return f"deque_from({self.g_aslist(args[0])})"
         if c == "collections.defaultdict":
-            return f"{self.ct(tv)}()"
+            fac = {"int": "D_INT", "float": "D_FLOAT", "str": "D_STR", "list": "D_LIST", "set": "D_SET",
+                   "bool": "D_BOOL"}[self.canonical(args[0])]
+            return f"dflav({self.ct(tv)}(), {fac})"
         if c == "dict.fromkeys":
             d, val = self.fresh("_d"), self.fresh("_v")
             lines = []
@@ -2714,7 +3026,8 @@ class Compiler:
                 ek = kind(el)
                 ek = "str" if ek == "bytes" else ek
                 conv = {("int", "str"): "parse_int(_a)", ("float", "str"): "parse_float(_a)",
-                        ("str", None): "to_str(_a)", ("int", "float"): "f2i(_a)"}.get(
+                        ("str", None): "to_str(_a)", ("int", "float"): "f2i(_a)", ("int", "num"): "f2i(_a)",
+                        ("float", "num"): "(double)(_a)"}.get(
                     (fc, ek if fc != "str" else None), f"({self.ct(rt)})(_a)")
                 f = f"[&](const {self.ct(el)}& _a) {{ return {conv}; }}"
             src = self.fresh("_m")
@@ -2757,8 +3070,10 @@ class Compiler:
             return f"f_open({G(0)}, {mode})"
         if c == "divmod":
             t = self.ct(arg(tv, 0))
-            return f"([&]() {{ {t} _a = {G(0)}, _b = {G(1)}; return std::tuple<{t}, {t}>(fdiv_(_a, _b), fmod_(_a, _b)); }}())"
+            return f"([&]() {{ {t} _a = ({t})({G(0)}), _b = ({t})({G(1)}); return std::tuple<{t}, {t}>(fdiv_(_a, _b), fmod_(_a, _b)); }}())"
         if c == "pow":
+            if kind(tv) == "num":
+                return f"n_pow(Num({G(0)}), Num({G(1)}))"
             if kind(tv) == "float":
                 return f"f_pow((double)({G(0)}), (double)({G(1)}))"
             return f"ipow({', '.join(G(i) for i in range(len(args)))})"
@@ -2788,6 +3103,8 @@ class Compiler:
             if f in ("floor", "ceil"):
                 if kind(self.t(args[0])) in ("int", "bool"):
                     return f"(i64)({a[0]})"
+                if kind(self.t(args[0])) == "num":
+                    return f"n_{f}(Num({a[0]}))"
                 return f"f2i(std::{f}((double)({a[0]})))"
             if f == "isqrt":
                 return f"isqrt({a[0]})"
@@ -2814,7 +3131,7 @@ class Compiler:
                 start = self.g(args[1]) if len(args) > 1 else "(i64)0"
                 fs = "true" if len(args) > 1 and kind(self.t(args[1])) == "float" else "false"
                 ek = kind(self.t(src.elt))
-                item = f"({ct})({{}})" if ct == "i64" or ek == "float" else "(i64)({})"
+                item = "Num({})" if ct == "Num" else f"({ct})({{}})" if ct == "i64" or ek == "float" else "(i64)({})"
                 return self.g_fused(src, f"Summer<{ct}, {PY_MINOR}> _acc(({ct})({start}), {fs});",
                                     lambda e: f"_acc.add({item.format(e)});", "return _acc.get();")
             if c == "any":
@@ -2824,7 +3141,7 @@ class Compiler:
             cmp = "<" if c == "min" else ">"
             return self.g_fused(src, f"{ct} _acc{{}}; bool _has = false;",
                                 lambda e: f"{{ {ct} _v = {e}; if (!_has || _v {cmp} _acc) {{ _acc = _v; _has = true; }} }}",
-                                f'if (!_has) die("ValueError", "{c}() arg is an empty sequence"); return _acc;')
+                                f'if (!_has) empty_arg("{c}"); return _acc;')
         lst = self.g_aslist(src)
         if c == "sum":
             start = self.g(args[1]) if len(args) > 1 else "(i64)0"
@@ -2892,6 +3209,13 @@ class Compiler:
                 return f"s_index({recv}, {a})"
             return f"s_{m}({recv}{', ' + a if a else ''})"
         if k == "dict":
+            if m in ("get", "pop") and len(args) > 1 and self.ct(self.t(n)) != self.ct(arg(self.t(n.func.value), 1)):
+                # the value found, or the default, each keeping its own type (d.get(k, 0) of float values)
+                rt, vt = self.ct(self.t(n)), self.ct(arg(self.t(n.func.value), 1))
+                d, k, dv = self.fresh("_d"), self.fresh("_k"), self.fresh("_v")
+                return (f"([&]() {{ auto {d} = {recv}; auto {k} = {G(0)}; {rt} {dv} = {G(1)}; i64 _e = {d}.d->find({k}); "
+                        f"if (_e < 0) return {dv}; {rt} _r = ({rt})(({vt}){d}.d->vals[_e]); "
+                        + (f"{d}.erase({k}); " if m == "pop" else "") + "return _r; }())")
             if m == "get":
                 vt = self.ct(arg(self.t(n.func.value), 1))
                 return f"{recv}.get({G(0)}, ({vt})({G(1)}))"
@@ -3070,9 +3394,7 @@ def build(path, out):
             cmd += ["-I", os.path.dirname(RUNTIME)] + inc + ld
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
-            sys.stderr.write(f"{path}: internal error: the C++ backend rejected generated code ({src})\n")
-            sys.stderr.write("\n".join(r.stderr.splitlines()[:12]) + "\n")
-            sys.exit(2)
+            raise BackendError(f"the C++ backend rejected generated code ({src})\n" + "\n".join(r.stderr.splitlines()[:12]))
         os.replace(cached + ".tmp", cached)
     if out:
         if os.path.exists(out):
@@ -3139,6 +3461,19 @@ def build_web(path, out, node=False):
         sys.exit(2)
 
 
+def plain_source(path):
+    """True if `path` is a readable file of UTF-8 text, the only kind Flint compiles."""
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as f:
+            data = f.read()
+        data.decode("utf-8")
+        return b"\0" not in data
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def run_memo(path):
     try:
         st = os.stat(path)
@@ -3180,6 +3515,10 @@ def main(argv):
             out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.splitext(path)[0]
         t0 = time.time()
         if cmd == "run":
+            py = os.environ.get("FLINT_PYTHON", sys.executable)
+            if not plain_source(path):
+                # Missing, unreadable, a directory, binary, another encoding: CPython says what it says.
+                os.execv(py, [py, path] + argv[2:])
             # Remember, per source file version, whether it compiles whole, so a restart skips type inference.
             memo = run_memo(path)
             known = None
@@ -3189,7 +3528,6 @@ def main(argv):
             except OSError:
                 pass
             # If the native run meets something only CPython does exactly, it starts over in CPython.
-            py = os.environ.get("FLINT_PYTHON", sys.executable)
             os.environ["FLINT_RERUN"] = f"{py}\n{os.path.abspath(path)}\n{SRC}"
             if known and known[0] == "native" and os.path.exists(known[1]):
                 os.execv(known[1], [known[1]] + argv[2:])
@@ -3236,6 +3574,9 @@ def main(argv):
         if e.fix:
             sys.stderr.write(f"  fix: {e.fix}\n")
         return 1
+    except BackendError as e:
+        sys.stderr.write(f"{path}: internal error: {e}\n")
+        return 2
 
 
 def cli():

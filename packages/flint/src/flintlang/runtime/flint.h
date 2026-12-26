@@ -110,6 +110,28 @@ void rerun_in_python(const char* why);
 }
 #endif
 
+// The CPython minor version whose behaviour the program matches (messages that changed between
+// versions); the generated program sets it first thing.
+inline int g_py_minor = 13;
+[[noreturn]] inline void empty_arg(const char* fn) {
+  std::string m = std::string(fn) + (g_py_minor >= 12 ? "() iterable argument is empty" : "() arg is an empty sequence");
+  die("ValueError", m.c_str());
+}
+
+// A variable read before anything was assigned to it: CPython raises NameError or UnboundLocalError (with
+// its own wording and suggestions), so the program reruns there; a standalone binary raises it itself.
+[[noreturn]] __attribute__((cold, noinline)) inline bool unbound(const char* name, bool local) {
+#ifdef FLINT_EXT
+  beyond_native("a variable was read before it was assigned");
+#else
+  rerun_in_python("a variable was read before it was assigned");
+  std::string n(name);
+  if (!local) die("NameError", ("name '" + n + "' is not defined").c_str());
+  die("UnboundLocalError", (g_py_minor >= 11 ? "cannot access local variable '" + n + "' where it is not associated with a value"
+                                             : "local variable '" + n + "' referenced before assignment").c_str());
+#endif
+}
+
 // 64-bit integer arithmetic, checked: where Python would grow the int, the work moves to CPython.
 [[noreturn]] inline void int_overflow() { beyond_native("an int outgrew 64 bits"); }
 inline i64 ck_add(i64 a, i64 b) { i64 r; if (__builtin_add_overflow(a, b, &r)) int_overflow(); return r; }
@@ -266,7 +288,18 @@ template <class T> struct List {
   i64 count(const T& x) const { i64 c = 0; for (auto& y : *v) c += ((T)y == x); return c; }
 };
 template <class T> bool operator==(const List<T>& a, const List<T>& b) { return *a.v == *b.v; }
-template <class T> bool operator<(const List<T>& a, const List<T>& b) { return *a.v < *b.v; }
+template <class T> bool operator!=(const List<T>& a, const List<T>& b) { return !(a == b); }
+// list_richcompare: the first items that differ (by ==) decide, else the lengths do.
+template <class T, class F> bool l_order(const List<T>& a, const List<T>& b, F op) {
+  size_t n = std::min(a.v->size(), b.v->size()), i = 0;
+  while (i < n && (T)(*a.v)[i] == (T)(*b.v)[i]) i++;
+  if (i < n) return op((T)(*a.v)[i], (T)(*b.v)[i]);
+  return op(a.v->size(), b.v->size());
+}
+template <class T> bool operator<(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x < y; }); }
+template <class T> bool operator<=(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x <= y; }); }
+template <class T> bool operator>(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x > y; }); }
+template <class T> bool operator>=(const List<T>& a, const List<T>& b) { return l_order(a, b, [](const auto& x, const auto& y) { return x >= y; }); }
 
 template <class T> List<T> l_fill(i64 n, const T& x) { List<T> r; if (n > 0) r.v->assign((size_t)n, x); return r; }
 template <class T> List<T> l_mul(const List<T>& l, i64 n) {
@@ -330,6 +363,10 @@ template <class V> V dflt() { return V(); }
 // Each slot carries 32 bits of the key's hash, so a probe only touches the key
 // itself when the hashes already match. Erased slots become tombstones (-2).
 struct Slot { int32_t e; uint32_t h; };
+// KeyError(key), with the key's repr as CPython prints it (defined after repr below).
+template <class K> [[noreturn]] void key_error(const K& k);
+// What a dict is in Python, which decides what reading a missing key does.
+enum DictFlavor : uint8_t { D_DICT, D_COUNTER, D_INT, D_FLOAT, D_STR, D_LIST, D_SET, D_BOOL };  // D_INT..: defaultdict(int)...
 template <class K, class V> struct DictImpl {
   // Dense mode (int keys only): while keys stay small and non-negative, direct[k] holds the entry
   // index and a lookup is one array read. The first key outside that range switches to hashing.
@@ -342,6 +379,7 @@ template <class K, class V> struct DictImpl {
   uint64_t mask = 7;
   i64 live = 0;
   bool dense = kInt;
+  uint8_t flavor = D_DICT;
   DictImpl() { if (!kInt) slots.assign(8, Slot{-1, 0}); }
   i64 find(const K& k) const {
     if constexpr (kInt) {
@@ -451,6 +489,28 @@ template <class K, class V> struct Dict {
     }
     return d->ref(k);
   }
+  // d[k] as a value: a missing key is a KeyError in a dict, 0 (not stored) in a Counter, and a new
+  // default entry in a defaultdict. A copy (containers are handles, so it shares their storage): a
+  // reference could dangle when a later read in the same expression adds an entry.
+  V at(const K& k) const {
+    if constexpr (DictImpl<K, V>::kInt) {
+      auto* im = &*d;
+      if (im->dense && (uint64_t)k < im->direct.size()) { int32_t e = im->direct[(size_t)k]; if (e >= 0) return im->vals[e]; }
+    }
+    i64 r = d->find(k);
+    if (r >= 0) return d->vals[r];
+    return missing(k);
+  }
+  __attribute__((noinline)) V missing(const K& k) const {
+    if (d->flavor == D_DICT) key_error(k);
+    if (d->flavor == D_COUNTER) return dflt<V>();
+    return d->ref(k);
+  }
+  // d[k] op= v: reads d[k] first (a KeyError in a plain dict), then stores.
+  Store<V>& aug(const K& k) const {
+    if (d->flavor == D_DICT) { i64 r = d->find(k); if (r < 0) key_error(k); return d->vals[r]; }
+    return d->ref(k);
+  }
   bool has(const K& k) const { return d->find(k) >= 0; }
   V get(const K& k, const V& dv) const { i64 r = d->find(k); return r >= 0 ? (V)d->vals[r] : dv; }
   Store<V>& setdefault(const K& k, const V& dv) const {
@@ -462,13 +522,13 @@ template <class K, class V> struct Dict {
   }
   V pop(const K& k) const {
     i64 r = d->find(k);
-    if (r < 0) die("KeyError", "key not found");
+    if (r < 0) key_error(k);
     V x = d->vals[r];
     d->erase(k);
     return x;
   }
   V pop(const K& k, const V& dv) const { return has(k) ? pop(k) : dv; }
-  void erase(const K& k) const { if (!d->erase(k)) die("KeyError", "key not found"); }
+  void erase(const K& k) const { if (!d->erase(k)) key_error(k); }
   template <class F> void each(F f) const {
     for (size_t e = 0; e < d->keys.size(); e++) if (!d->dead[e]) f(d->keys[e], d->vals[e]);
   }
@@ -487,8 +547,8 @@ template <class K, class V> struct Dict {
     return r;
   }
   void update(const Dict& o) const { o.each([&](const K& k, auto& v) { d->ref(k) = v; }); }
-  void clear() const { *d = DictImpl<K, V>(); }
-  Dict copy() const { Dict r; update_into(r); return r; }
+  void clear() const { uint8_t f = d->flavor; *d = DictImpl<K, V>(); d->flavor = f; }
+  Dict copy() const { Dict r; r.d->flavor = d->flavor; update_into(r); return r; }
   void update_into(const Dict& r) const { each([&](const K& k, auto& v) { r.d->ref(k) = v; }); }
 };
 
@@ -1089,6 +1149,83 @@ inline i64 round_(i64 x, i64 n) {  // ints stay ints; ties go to the even multip
 inline i64 iabs(i64 x) { return x < 0 ? ck_neg(x) : x; }
 inline double iabs(double x) { return std::fabs(x); }
 
+// ---------- Num: a variable, list element or dict value that holds an int at one point and a float (or a
+// bool) at another, as Python allows (`x = 0` then `x += 0.5`). Only places where type inference finds such a
+// mix get one; everything else stays a plain i64 or double. The tag decides each operation as CPython would.
+struct Num {
+  union { i64 i; double d; };
+  uint8_t t;  // 0 bool, 1 int, 2 float
+  Num() : i(0), t(1) {}
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+  Num(I v) : i((i64)v), t(1) {}
+  Num(bool b) : i(b), t(0) {}
+  Num(B8 b) : i(b.x), t(0) {}
+  Num(double v) : d(v), t(2) {}
+  double f() const { return t == 2 ? d : (double)i; }
+  explicit operator double() const { return f(); }
+};
+inline bool truthy(Num x) { return x.t == 2 ? x.d != 0 : x.i != 0; }
+inline bool n_fl(Num a, Num b) { return (a.t | b.t) & 2; }  // a float is involved: the result is a float
+inline Num n_add(Num a, Num b) { return n_fl(a, b) ? Num(a.f() + b.f()) : Num(ck_add(a.i, b.i)); }
+inline Num n_sub(Num a, Num b) { return n_fl(a, b) ? Num(a.f() - b.f()) : Num(ck_sub(a.i, b.i)); }
+inline Num n_mul(Num a, Num b) { return n_fl(a, b) ? Num(a.f() * b.f()) : Num(ck_mul(a.i, b.i)); }
+inline double n_div(Num a, Num b) { return n_fl(a, b) ? tdiv(a.f(), b.f()) : idiv(a.i, b.i); }
+inline Num n_fdiv(Num a, Num b) { return n_fl(a, b) ? Num(fdiv(a.f(), b.f())) : Num(fdiv(a.i, b.i)); }
+inline Num n_mod(Num a, Num b) { return n_fl(a, b) ? Num(fmod_(a.f(), b.f())) : Num(fmod_(a.i, b.i)); }
+inline Num n_pow(Num a, Num b) {  // int ** negative int is float ** float in CPython
+  if (n_fl(a, b) || b.i < 0) return Num(f_pow(a.f(), b.f()));
+  return Num(ipow(a.i, b.i));
+}
+inline Num n_neg(Num a) { return a.t == 2 ? Num(-a.d) : Num(ck_neg(a.i)); }
+inline Num n_pos(Num a) { return a.t == 2 ? a : Num(a.i); }  // +True is 1
+inline Num iabs(Num a) { return a.t == 2 ? Num(std::fabs(a.d)) : Num(iabs(a.i)); }
+inline Num fdiv(Num a, Num b) { return n_fdiv(a, b); }
+inline Num fmod_(Num a, Num b) { return n_mod(a, b); }
+inline i64 f2i(Num a) { return a.t == 2 ? f2i(a.d) : a.i; }
+inline i64 n_floor(Num a) { return a.t == 2 ? f2i(std::floor(a.d)) : a.i; }
+inline i64 n_ceil(Num a) { return a.t == 2 ? f2i(std::ceil(a.d)) : a.i; }
+inline i64 round_(Num a) { return a.t == 2 ? round_(a.d) : a.i; }
+inline Num round_(Num a, i64 n) { return a.t == 2 ? Num(round_(a.d, n)) : Num(round_(a.i, n)); }
+// Compared exactly, as CPython does: -1, 0, 1, or 2 when a NaN is involved.
+inline int n_cmp(Num a, Num b) {
+  if (!n_fl(a, b)) return a.i < b.i ? -1 : a.i > b.i;
+  if (a.t == 2 && b.t == 2) return a.d < b.d ? -1 : a.d > b.d ? 1 : a.d == b.d ? 0 : 2;
+  return a.t == 2 ? cmp_if(a.d, b.i) : cmp_if(a.i, b.d);
+}
+inline bool operator==(Num a, Num b) { return n_cmp(a, b) == 0; }
+inline bool operator!=(Num a, Num b) { return n_cmp(a, b) != 0; }
+inline bool operator<(Num a, Num b) { return n_cmp(a, b) == -1; }
+inline bool operator>(Num a, Num b) { return n_cmp(a, b) == 1; }
+inline bool operator<=(Num a, Num b) { int c = n_cmp(a, b); return c == -1 || c == 0; }
+inline bool operator>=(Num a, Num b) { int c = n_cmp(a, b); return c == 1 || c == 0; }
+// Equal numbers hash equally (1, 1.0 and True are one dict key), and sets use CPython's own hash.
+inline uint64_t fhash(Num x) {
+  if (x.t != 2) return fhash(x.i);
+  if (x.d >= -9223372036854775808.0 && x.d < 9223372036854775808.0 && x.d == std::floor(x.d)) return fhash((i64)x.d);
+  return fhash(x.d);
+}
+inline i64 py_hash(Num x) { return x.t == 2 ? py_hash(x.d) : x.t == 1 ? py_hash(x.i) : x.i; }
+// Values that compare equal yet print differently (1 and 1.0): sorting them must keep their order, as Python's does.
+template <class T> struct EqDistinct : std::false_type {};
+template <> struct EqDistinct<Num> : std::true_type {};
+// Floats: only 0.0 and -0.0 are equal yet print differently, so a sort is stable only when a zero is present.
+template <class T> struct HasFloat : std::false_type {};
+template <> struct HasFloat<double> : std::true_type {};
+template <> struct HasFloat<Num> : std::true_type {};
+template <class... Ts> struct HasFloat<std::tuple<Ts...>> : std::bool_constant<(HasFloat<Ts>::value || ...)> {};
+template <class T> struct HasFloat<List<T>> : HasFloat<T> {};
+// (A NaN compares false with everything, so where it ends up depends on timsort's exact steps: CPython.)
+template <class T> bool has_zero(const T&) { return false; }
+inline bool has_zero(double x) {
+  if (x != x) beyond_native("sorting floats that include a NaN");
+  return x == 0;
+}
+inline bool has_zero(Num x) { return x.t == 2 && has_zero(x.d); }
+template <class... Ts> bool has_zero(const std::tuple<Ts...>& t) { return std::apply([](const auto&... x) { return (has_zero(x) | ...); }, t); }
+template <class T> bool has_zero(const List<T>& l) { bool z = false; for (auto& x : *l.v) z |= has_zero((T)x); return z; }  // all of it: a NaN anywhere
+template <class... Ts> struct EqDistinct<std::tuple<Ts...>> : std::bool_constant<(EqDistinct<Ts>::value || ...)> {};
+template <class T> struct EqDistinct<List<T>> : EqDistinct<T> {};
+
 // ---------- str(), print and repr
 
 inline void put(std::string& o, Str s) { o.append(s.p, (size_t)s.n); }
@@ -1150,6 +1287,7 @@ inline void putr(std::string& o, Str s) {
   }
   o += q;
 }
+inline void put(std::string& o, Num x) { if (x.t == 2) put(o, x.d); else if (x.t == 1) put(o, x.i); else put(o, (bool)x.i); }
 template <class T> void put(std::string& o, const List<T>& l);
 template <class... Ts> void put(std::string& o, const std::tuple<Ts...>& t);
 template <class K, class V> void put(std::string& o, const Dict<K, V>& d);
@@ -1169,10 +1307,23 @@ template <class... Ts> void put(std::string& o, const std::tuple<Ts...>& t) {
   o += ')';
 }
 template <class K, class V> void put(std::string& o, const Dict<K, V>& d) {
+  static const char* factory[] = {"", "", "int", "float", "str", "list", "set", "bool"};
+  uint8_t f = d.d->flavor;
+  if (f == D_COUNTER) {  // Counter's repr: most common first, Counter() when empty
+    if (!d.size()) { o += "Counter()"; return; }
+    o += "Counter({";
+    bool first = true;
+    auto mc = d.most_common();  // (a range-for over a temporary's member would outlive it)
+    for (auto& [k, v] : *mc.v) { if (!first) o += ", "; first = false; putr(o, k); o += ": "; putr(o, v); }
+    o += "})";
+    return;
+  }
+  if (f != D_DICT) { o += "defaultdict(<class '"; o += factory[f]; o += "'>, "; }
   o += '{';
   bool first = true;
   d.each([&](const K& k, auto& v) { if (!first) o += ", "; first = false; putr(o, k); o += ": "; putr(o, (V)v); });
   o += '}';
+  if (f != D_DICT) o += ')';
 }
 template <class T> void put(std::string& o, const Set<T>& s) {
   if (!s.size()) { o += "set()"; return; }
@@ -1202,10 +1353,12 @@ inline void out_write(Str s) { put(g_out, s); maybe_flush(); }
 template <class T> Str to_str(const T& x) { std::string o; put(o, x); return mkstr(o); }
 inline Str to_str(Str s) { return s; }
 template <class T> Str repr(const T& x) { std::string o; putr(o, x); return mkstr(o); }
+template <class K> [[noreturn]] void key_error(const K& k) { std::string o; putr(o, k); die("KeyError", o.c_str()); }
+template <class D> D dflav(D d, uint8_t f) { d.d->flavor = f; return d; }
 
 // ---------- format specs ("{:>8.2f}", "%5d")
 
-struct Spec { char fill = ' ', align = 0, sign = '-', type = 0; bool zero = false, comma = false; int width = 0, prec = -1; };
+struct Spec { char fill = ' ', align = 0, sign = '-', type = 0, gsep = ','; bool zero = false, comma = false; int width = 0, prec = -1; };
 inline Spec parse_spec(const char* s) {
   Spec p;
   auto isal = [](char c) { return c == '<' || c == '>' || c == '^' || c == '='; };
@@ -1214,16 +1367,17 @@ inline Spec parse_spec(const char* s) {
   if (*s == '+' || *s == '-' || *s == ' ') p.sign = *s++;
   if (*s == '0') { p.zero = true; s++; }
   while (*s >= '0' && *s <= '9') p.width = p.width * 10 + (*s++ - '0');
-  if (*s == ',' || *s == '_') { p.comma = true; s++; }
+  if (*s == ',' || *s == '_') { p.comma = true; p.gsep = *s++; }
   if (*s == '.') { s++; p.prec = 0; while (*s >= '0' && *s <= '9') p.prec = p.prec * 10 + (*s++ - '0'); }
   if (*s) p.type = *s;
   return p;
 }
-inline void group3(std::string& digits) {
+// Digit grouping: "," or "_" every 3 digits; "_" every 4 in hex, octal and binary, as Python does.
+inline void group3(std::string& digits, char sep = ',', int every = 3) {
   size_t start = (digits[0] == '-') ? 1 : 0;
   size_t dot = digits.find('.');
   size_t end = dot == std::string::npos ? digits.size() : dot;
-  for (i64 i = (i64)end - 3; i > (i64)start; i -= 3) digits.insert((size_t)i, ",");
+  for (i64 i = (i64)end - every; i > (i64)start; i -= every) digits.insert((size_t)i, 1, sep);
 }
 inline void pad(std::string& o, std::string body, const Spec& p, char dalign) {
   char a = p.align ? p.align : dalign;
@@ -1239,12 +1393,35 @@ inline void pad(std::string& o, std::string body, const Spec& p, char dalign) {
   else if (a == '^') { o.append(n / 2, p.fill); o += body; o.append(n - n / 2, p.fill); }
   else { o.append(n, p.fill); o += body; }
 }
+[[noreturn]] inline void bad_code(char t, const char* type) {
+  die("ValueError", (std::string("Unknown format code '") + t + "' for object of type '" + type + "'").c_str());
+}
 inline void fmt(std::string& o, double x, const char* spec) {
   Spec p = parse_spec(spec);
   std::string b;
   char t = p.type;
+  if (t && !strchr("eEfFgG%", t)) bad_code(t, "float");
   if (!t && p.prec < 0) put(b, x);
-  else {
+  else if (!t && std::isfinite(x)) {
+    // No type but a precision: like 'g', yet switching to an exponent one digit sooner and always
+    // keeping a digit after the point (format(12.0, ".3") is "12.0", format(123.0, ".3") "1.23e+02").
+    int P = p.prec ? p.prec : 1;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%.*e", P - 1, x);
+    int X = atoi(strchr(buf, 'e') + 1);
+    if (X >= -4 && X < P - 1) {
+      snprintf(buf, sizeof buf, "%.*f", P - 1 - X, x);
+      b = buf;
+      if (b.find('.') == std::string::npos) b += ".0";
+      while (b.back() == '0' && b[b.size() - 2] != '.') b.pop_back();
+    } else {
+      std::string s = buf;
+      size_t e = s.find('e');
+      std::string m = s.substr(0, e);
+      if (m.find('.') != std::string::npos) { while (m.back() == '0') m.pop_back(); if (m.back() == '.') m.pop_back(); }
+      b = m + s.substr(e);
+    }
+  } else {
     char f[16];
     char tt = t ? t : 'g';
     if (tt == '%') { x *= 100; tt = 'f'; }
@@ -1254,14 +1431,22 @@ inline void fmt(std::string& o, double x, const char* spec) {
     b = buf;
     if (t == '%') b += '%';
   }
-  if (p.comma) group3(b);
-  if (p.sign == '+' && x >= 0) b = "+" + b;
+  if (p.comma) group3(b, p.gsep);
+  if (p.sign != '-' && !std::signbit(x)) b = std::string(1, p.sign) + b;  // "+" or " " (-0.0 keeps its minus)
   pad(o, b, p, '>');
 }
 inline void fmt(std::string& o, i64 x, const char* spec) {
   Spec p = parse_spec(spec);
-  if (p.type == 'f' || p.type == 'F' || p.type == 'e' || p.type == 'g' || p.type == '%') { fmt(o, (double)x, spec); return; }
+  if (p.type && strchr("eEfFgG%", p.type)) { fmt(o, (double)x, spec); return; }
+  if (p.prec >= 0) die("ValueError", "Precision not allowed in integer format specifier");
+  if (p.type && !strchr("bcdoxX", p.type)) bad_code(p.type, "int");
   std::string b;
+  if (p.type == 'c') {
+    if (x < 0 || x > 127) beyond_native("format code 'c' past ASCII");
+    b = std::string(1, (char)x);
+    pad(o, b, p, '<');
+    return;
+  }
   if (p.type == 'x' || p.type == 'X' || p.type == 'o' || p.type == 'b') {
     int base = p.type == 'o' ? 8 : p.type == 'b' ? 2 : 16;
     char buf[80];
@@ -1269,16 +1454,20 @@ inline void fmt(std::string& o, i64 x, const char* spec) {
     b.assign(buf, r.ptr);
     if (p.type == 'X') for (auto& c : b) c = (char)toupper(c);
   } else put(b, x);
-  if (p.comma) group3(b);
-  if (p.sign == '+' && x >= 0) b = "+" + b;
+  if (p.comma) group3(b, p.gsep, (p.type == 'x' || p.type == 'X' || p.type == 'o' || p.type == 'b') ? 4 : 3);
+  if (p.sign != '-' && x >= 0) b = std::string(1, p.sign) + b;
   pad(o, b, p, '>');
 }
 inline void fmt(std::string& o, bool x, const char* spec) {
   if (*spec) fmt(o, (i64)x, spec);
   else put(o, x);
 }
+inline void fmt(std::string& o, Num x, const char* spec) {
+  if (x.t == 2) fmt(o, x.d, spec); else if (x.t == 1) fmt(o, x.i, spec); else fmt(o, (bool)x.i, spec);
+}
 inline void fmt(std::string& o, Str s, const char* spec) {
   Spec p = parse_spec(spec);
+  if (p.type && p.type != 's') bad_code(p.type, "str");
   std::string b(s.p, (size_t)(p.prec >= 0 ? std::min<i64>(p.prec, s.n) : s.n));
   pad(o, b, p, '<');
 }
@@ -1312,8 +1501,14 @@ template <class A> const char* pct_one(std::string& o, const char* f, const A& a
   char t = *f ? *f++ : 's';
   if (t == 'd' || t == 'i' || t == 'u') {
     if constexpr (std::is_same_v<A, double>) fmt(o, (i64)a, spec.c_str());
+    else if constexpr (std::is_same_v<A, Num>) fmt(o, f2i(a), spec.c_str());
     else fmt(o, a, spec.c_str());
-  } else if (t == 's' || t == 'r') fmt(o, a, spec.c_str());
+  } else if (t == 's' || t == 'r') {  // str() or repr() of the value, right-aligned in a width unless %-
+    std::string b;
+    if (t == 'r') putr(b, a); else put(b, a);
+    if (!left) spec.insert(0, ">");
+    fmt(o, mkstr(b), spec.c_str());
+  }
   else { spec += t; fmt(o, a, spec.c_str()); }
   return f;
 }
@@ -1984,7 +2179,12 @@ inline void l_sort(const List<i64>& l, bool rev) {
   if (rev) std::reverse(l.v->begin(), l.v->end());
 }
 template <class T> void l_sort(const List<T>& l, bool rev) {
-  if (!rev) std::sort(l.v->begin(), l.v->end());
+  bool stable = EqDistinct<T>::value;
+  if constexpr (HasFloat<T>::value || EqDistinct<T>::value) stable = has_zero(l) || stable;
+  if (stable) {  // (an explicit comparator: libc++ radix-sorts big arithmetic arrays by bits, -0.0 before 0.0)
+    if (!rev) std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return a < b; });
+    else std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
+  } else if (!rev) std::sort(l.v->begin(), l.v->end());
   else std::sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
 }
 template <class T, class F> void l_sort(const List<T>& l, F key, bool rev) {
@@ -1992,6 +2192,7 @@ template <class T, class F> void l_sort(const List<T>& l, F key, bool rev) {
   std::vector<std::pair<KT, size_t>> ks;
   ks.reserve(l.v->size());
   for (size_t i = 0; i < l.v->size(); i++) ks.emplace_back(key((T)(*l.v)[i]), i);
+  if constexpr (HasFloat<KT>::value || EqDistinct<KT>::value) for (auto& k : ks) has_zero(k.first);  // NaN keys: CPython
   if (!rev) std::stable_sort(ks.begin(), ks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   else std::stable_sort(ks.begin(), ks.end(), [](const auto& a, const auto& b) { return b.first < a.first; });
   Vec<Store<T>> out;
@@ -2015,26 +2216,26 @@ template <class C, class F> auto l_sorted(const C& c, F key, bool rev) { auto l 
 template <class C> auto l_reversed(const C& c) { auto l = to_list(c); l.reverse(); return l; }
 
 template <class T> T l_max(const List<T>& l) {
-  if (l.v->empty()) die("ValueError", "max() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("max");
   T b = (*l.v)[0];
   for (auto& x : *l.v) if (b < (T)x) b = x;
   return b;
 }
 template <class T> T l_min(const List<T>& l) {
-  if (l.v->empty()) die("ValueError", "min() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("min");
   T b = (*l.v)[0];
   for (auto& x : *l.v) if ((T)x < b) b = x;
   return b;
 }
 template <class T, class F> T l_max(const List<T>& l, F key) {
-  if (l.v->empty()) die("ValueError", "max() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("max");
   T b = (*l.v)[0];
   auto bk = key(b);
   for (auto& x : *l.v) { auto k = key((T)x); if (bk < k) { b = x; bk = k; } }
   return b;
 }
 template <class T, class F> T l_min(const List<T>& l, F key) {
-  if (l.v->empty()) die("ValueError", "min() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("min");
   T b = (*l.v)[0];
   auto bk = key(b);
   for (auto& x : *l.v) { auto k = key((T)x); if (k < bk) { b = x; bk = k; } }
@@ -2075,6 +2276,19 @@ template <int V> struct Summer<double, V> {
     if (!any && !float_start) beyond_native("sum() of no items is the int 0, not a float");
     return (lo && std::isfinite(lo)) ? hi + lo : hi;
   }
+};
+// A sum of ints and floats mixed, as builtin_sum does it: exact ints until the first float, then floats.
+template <int V> struct Summer<Num, V> {
+  Summer<double, V> f{0.0, true};
+  i64 s = 0;
+  bool fm = false;
+  Summer(Num start, bool) { if (start.t == 2) { fm = true; f.hi = start.d; } else s = start.i; }
+  void add(Num x) {
+    if (fm) { if (x.t == 2) f.add(x.d); else f.add(x.i); }
+    else if (x.t != 2) s = ck_add(s, x.i);
+    else { fm = true; f.hi = (double)s + x.d; }  // int + float, then the float loop
+  }
+  Num get() const { return fm ? Num(f.get()) : Num(s); }
 };
 template <class R, int V, class T, class S> R l_sum(const List<T>& l, S start, bool float_start) {
   Summer<R, V> acc((R)start, float_start);
@@ -2130,8 +2344,8 @@ template <class T> T h_replace(const List<T>& h, const T& x) {
   return r;
 }
 
-template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; for (auto& x : *l.v) d[x] += 1; return d; }
-inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
+template <class T> Dict<T, i64> counter_from(const List<T>& l) { Dict<T, i64> d; d.d->flavor = D_COUNTER; for (auto& x : *l.v) d[x] += 1; return d; }
+inline Dict<Str, i64> counter_from(Str s) { Dict<Str, i64> d; d.d->flavor = D_COUNTER; for (i64 i = 0; i < s.n; i++) d[ch1((unsigned char)s.p[i])] += 1; return d; }
 template <> inline void Set<Str>::update(Str str) const { for (i64 i = 0; i < str.n; i++) add(ch1((unsigned char)str.p[i])); }
 inline Set<Str> set_from(Str s) { Set<Str> r; r.update(s); return r; }
 

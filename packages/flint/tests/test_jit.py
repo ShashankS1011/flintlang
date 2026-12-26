@@ -135,3 +135,40 @@ def test_sets_keep_python_order_across_the_boundary(tmp_path):
     assert 123456789 in got_grow and len(got_grow) == len(want_grow) + 1
     how = {name for (mod, name, sig), v in flintlang.jit_report().items() if v == "native"}
     assert {"walk", "grow"} <= how
+
+
+def test_frozen_arguments_stay_native_between_calls(tmp_path):
+    m = load(tmp_path, """
+        from flintlang import jit
+
+        @jit
+        def score(words: list[str], weights: list[float], utt: str) -> float:
+            s = 0.0
+            for i in range(len(words)):
+                if words[i] in utt:
+                    s += weights[i]
+            return s
+
+        @jit
+        def nested(rows: list[list[int]]) -> int:
+            t = 0
+            for r in rows:
+                for x in r:
+                    t += x
+            return t
+    """)
+    words = ["w%d" % i for i in range(2000)]
+    weights = [i / 7 for i in range(2000)]
+    fw, fx = flintlang.freeze(words), flintlang.freeze(weights)
+    assert isinstance(fw, tuple) and list(fw) == words and fw[3] == "w3" and len(fw) == 2000
+    for utt in ["w1 w2", "w19 w199 w1999", ""]:
+        assert m.score(fw, fx, utt) == m.score(words, weights, utt) == m.score.__wrapped__(words, weights, utt)
+    rows = flintlang.freeze([[1, 2], [3], [4, 5, 6]])
+    assert m.nested(rows) == m.nested(rows) == 21
+    how = {sig: v for (mod, name, sig), v in flintlang.jit_report().items() if name in ("score", "nested")}
+    assert set(how.values()) == {"native"}
+    try:
+        flintlang.freeze([object()])
+        raise AssertionError("freeze accepted a mutable object")
+    except TypeError:
+        pass
