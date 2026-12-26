@@ -1392,7 +1392,12 @@ template <class A> const char* pct_one(std::string& o, const char* f, const A& a
     if constexpr (std::is_same_v<A, double>) fmt(o, (i64)a, spec.c_str());
     else if constexpr (std::is_same_v<A, Num>) fmt(o, f2i(a), spec.c_str());
     else fmt(o, a, spec.c_str());
-  } else if (t == 's' || t == 'r') fmt(o, a, spec.c_str());
+  } else if (t == 's' || t == 'r') {  // str() or repr() of the value, right-aligned in a width unless %-
+    std::string b;
+    if (t == 'r') putr(b, a); else put(b, a);
+    if (!left) spec.insert(0, ">");
+    fmt(o, mkstr(b), spec.c_str());
+  }
   else { spec += t; fmt(o, a, spec.c_str()); }
   return f;
 }
