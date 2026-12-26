@@ -26,7 +26,7 @@ CASES = [
     ("core_number", lambda G, **b: nx.core_number(G, **b)),
     ("square_clustering", lambda G, **b: nx.square_clustering(G, **b)),
     ("connected_components", lambda G, **b: [sorted(c) for c in nx.connected_components(G, **b)]),
-    ("single_source_shortest_path_length", lambda G, **b: nx.single_source_shortest_path_length(G, 0, **b)),
+    ("single_source_shortest_path_length", lambda G, **b: nx.single_source_shortest_path_length(G, next(iter(G)), **b)),
     ("all_pairs_shortest_path_length", lambda G, **b: dict(nx.all_pairs_shortest_path_length(G, **b))),
 ]
 
