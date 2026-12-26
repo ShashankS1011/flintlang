@@ -29,8 +29,43 @@ REPORT = os.environ.get("FLINT_REPORT") == "1"
 _RUNTIME_HASH = flintc.version_hash()
 
 
+class Frozen(tuple):
+    """An immutable list for jit functions, made by freeze(): converted to native form on its first native
+    call and reused by later calls, instead of being converted on every call."""
+
+    def __repr__(self):
+        return "freeze(" + repr(list(self)) + ")"
+
+
+def freeze(xs):
+    """A read-only copy of the list `xs` that jit-compiled functions can keep in native form between calls.
+
+    It is a tuple (index it, slice it, iterate it, take its len); nested lists are frozen too. Elements
+    must be ints, floats, strs, bools, bytes or tuples of them, so nothing inside can change.
+    """
+    out = []
+    for x in xs:
+        if type(x) is list or type(x) is Frozen:
+            x = freeze(x)
+        elif not _immutable(x):
+            raise TypeError(f"freeze() needs ints, floats, strs, bools, bytes, tuples or lists of them, not {type(x).__name__}")
+        out.append(x)
+    return Frozen(out)
+
+
+def _immutable(x):
+    if type(x) in (int, float, str, bool, bytes):
+        return True
+    return type(x) is tuple and all(_immutable(y) for y in x)
+
+
 def type_sig(v):
     """The Flint annotation for a runtime value, or None if it has no compiled equivalent."""
+    if type(v) is Frozen:
+        if not v:
+            return None
+        e = type_sig(v[0])
+        return None if e is None else f"list[{e}]"
     if isinstance(v, bool):
         return "bool"
     if isinstance(v, int):

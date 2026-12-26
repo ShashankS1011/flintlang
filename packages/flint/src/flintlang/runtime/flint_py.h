@@ -4,6 +4,7 @@
 // at the boundary.
 #pragma once
 #include <Python.h>
+#include <typeinfo>
 
 #ifdef FLINT_EXT
 struct PyFail {};  // the Python error indicator is already set
@@ -180,8 +181,9 @@ inline bool from_py(PyObject* o, Bytes& out) {
   return true;
 }
 inline bool from_py(PyObject* o, Py& out) { out = Py::borrow(o); return true; }
+template <class T> bool from_frozen(PyObject* o, List<T>& out);
 template <class T> bool from_py(PyObject* o, List<T>& out) {
-  if (!PyList_Check(o)) return false;
+  if (!PyList_Check(o)) return PyTuple_Check(o) && !PyTuple_CheckExact(o) && from_frozen(o, out);
   Py_ssize_t n = PyList_GET_SIZE(o);
   out.v->reserve((size_t)n);
   for (Py_ssize_t i = 0; i < n; i++) {
@@ -194,6 +196,47 @@ template <class T> bool from_py(PyObject* o, List<T>& out) {
 // Sets cross the boundary with their hash table copied slot for slot, so iteration order stays
 // Python's on both sides. That needs Flint's hash to equal CPython's for every element (ints,
 // floats, tuples of them); a str set is rebuilt instead (its order is per-process random in CPython).
+// flintlang.freeze(): an immutable tuple subclass. Its native form, built on the first call that needs it,
+// is kept on the object (one per native type); each later call gets a memcpy-speed deep copy of it (so
+// nothing a call does can change what the next call sees) instead of a conversion from Python objects.
+template <class T> struct IsList : std::false_type {};
+template <class U> struct IsList<List<U>> : std::true_type {};
+template <class T> List<T> deep_copy(const List<T>& l) {
+  List<T> r;
+  if constexpr (IsList<T>::value) { r.v->reserve(l.v->size()); for (auto& x : *l.v) r.v->push_back(deep_copy(x)); }
+  else *r.v = *l.v;
+  return r;
+}
+template <class T> void drop_list(PyObject* cap) { delete (List<T>*)PyCapsule_GetPointer(cap, "flint.list"); }
+template <class T> bool from_frozen(PyObject* o, List<T>& out) {
+  static PyObject* frozen = [] {
+    PyObject* m = PyImport_ImportModule("flintlang.hybrid");
+    PyObject* t = m ? PyObject_GetAttrString(m, "Frozen") : nullptr;
+    Py_XDECREF(m);
+    if (!t) PyErr_Clear();
+    return t;  // kept for the life of the process
+  }();
+  if (!frozen || (PyObject*)Py_TYPE(o) != frozen) return false;
+  PyObject* d = PyObject_GenericGetDict(o, nullptr);
+  if (!d) { PyErr_Clear(); return false; }
+  Py dict(d);
+  const char* key = typeid(List<T>).name();
+  if (PyObject* cap = PyDict_GetItemString(d, key)) {  // borrowed
+    out = deep_copy(*(List<T>*)PyCapsule_GetPointer(cap, "flint.list"));
+    return true;
+  }
+  Py_ssize_t n = PyTuple_GET_SIZE(o);
+  out.v->reserve((size_t)n);
+  for (Py_ssize_t i = 0; i < n; i++) {
+    T x;
+    if (!from_py(PyTuple_GET_ITEM(o, i), x)) return false;
+    out.v->push_back(x);
+  }
+  PyObject* cap = PyCapsule_New(new List<T>(deep_copy(out)), "flint.list", drop_list<T>);
+  if (!cap || PyDict_SetItemString(d, key, cap) < 0) { PyErr_Clear(); Py_XDECREF(cap); return true; }
+  Py_DECREF(cap);
+  return true;
+}
 template <class T> bool from_py(PyObject* o, Set<T>& out) {
   if (!PySet_Check(o) && !PyFrozenSet_Check(o)) return false;
 #ifndef Py_GIL_DISABLED
