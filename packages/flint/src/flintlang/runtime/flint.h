@@ -1194,12 +1194,18 @@ template <> struct EqDistinct<Num> : std::true_type {};
 // Floats: only 0.0 and -0.0 are equal yet print differently, so a sort is stable only when a zero is present.
 template <class T> struct HasFloat : std::false_type {};
 template <> struct HasFloat<double> : std::true_type {};
+template <> struct HasFloat<Num> : std::true_type {};
 template <class... Ts> struct HasFloat<std::tuple<Ts...>> : std::bool_constant<(HasFloat<Ts>::value || ...)> {};
 template <class T> struct HasFloat<List<T>> : HasFloat<T> {};
+// (A NaN compares false with everything, so where it ends up depends on timsort's exact steps: CPython.)
 template <class T> bool has_zero(const T&) { return false; }
-inline bool has_zero(double x) { return x == 0; }
-template <class... Ts> bool has_zero(const std::tuple<Ts...>& t) { return std::apply([](const auto&... x) { return (has_zero(x) || ...); }, t); }
-template <class T> bool has_zero(const List<T>& l) { for (auto& x : *l.v) if (has_zero((T)x)) return true; return false; }
+inline bool has_zero(double x) {
+  if (x != x) beyond_native("sorting floats that include a NaN");
+  return x == 0;
+}
+inline bool has_zero(Num x) { return x.t == 2 && has_zero(x.d); }
+template <class... Ts> bool has_zero(const std::tuple<Ts...>& t) { return std::apply([](const auto&... x) { return (has_zero(x) | ...); }, t); }
+template <class T> bool has_zero(const List<T>& l) { bool z = false; for (auto& x : *l.v) z |= has_zero((T)x); return z; }  // all of it: a NaN anywhere
 template <class... Ts> struct EqDistinct<std::tuple<Ts...>> : std::bool_constant<(EqDistinct<Ts>::value || ...)> {};
 template <class T> struct EqDistinct<List<T>> : EqDistinct<T> {};
 
@@ -2143,7 +2149,7 @@ inline void l_sort(const List<i64>& l, bool rev) {
 }
 template <class T> void l_sort(const List<T>& l, bool rev) {
   bool stable = EqDistinct<T>::value;
-  if constexpr (HasFloat<T>::value) stable = stable || has_zero(l);
+  if constexpr (HasFloat<T>::value || EqDistinct<T>::value) stable = has_zero(l) || stable;
   if (stable) {  // (an explicit comparator: libc++ radix-sorts big arithmetic arrays by bits, -0.0 before 0.0)
     if (!rev) std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return a < b; });
     else std::stable_sort(l.v->begin(), l.v->end(), [](const auto& a, const auto& b) { return b < a; });
@@ -2155,6 +2161,7 @@ template <class T, class F> void l_sort(const List<T>& l, F key, bool rev) {
   std::vector<std::pair<KT, size_t>> ks;
   ks.reserve(l.v->size());
   for (size_t i = 0; i < l.v->size(); i++) ks.emplace_back(key((T)(*l.v)[i]), i);
+  if constexpr (HasFloat<KT>::value || EqDistinct<KT>::value) for (auto& k : ks) has_zero(k.first);  // NaN keys: CPython
   if (!rev) std::stable_sort(ks.begin(), ks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   else std::stable_sort(ks.begin(), ks.end(), [](const auto& a, const auto& b) { return b.first < a.first; });
   Vec<Store<T>> out;
