@@ -107,6 +107,14 @@ void rerun_in_python(const char* why);
 }
 #endif
 
+// The CPython minor version whose behaviour the program matches (messages that changed between
+// versions); the generated program sets it first thing.
+inline int g_py_minor = 13;
+[[noreturn]] inline void empty_arg(const char* fn) {
+  std::string m = std::string(fn) + (g_py_minor >= 12 ? "() iterable argument is empty" : "() arg is an empty sequence");
+  die("ValueError", m.c_str());
+}
+
 // 64-bit integer arithmetic, checked: where Python would grow the int, the work moves to CPython.
 [[noreturn]] inline void int_overflow() { beyond_native("an int outgrew 64 bits"); }
 inline i64 ck_add(i64 a, i64 b) { i64 r; if (__builtin_add_overflow(a, b, &r)) int_overflow(); return r; }
@@ -2089,26 +2097,26 @@ template <class C, class F> auto l_sorted(const C& c, F key, bool rev) { auto l 
 template <class C> auto l_reversed(const C& c) { auto l = to_list(c); l.reverse(); return l; }
 
 template <class T> T l_max(const List<T>& l) {
-  if (l.v->empty()) die("ValueError", "max() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("max");
   T b = (*l.v)[0];
   for (auto& x : *l.v) if (b < (T)x) b = x;
   return b;
 }
 template <class T> T l_min(const List<T>& l) {
-  if (l.v->empty()) die("ValueError", "min() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("min");
   T b = (*l.v)[0];
   for (auto& x : *l.v) if ((T)x < b) b = x;
   return b;
 }
 template <class T, class F> T l_max(const List<T>& l, F key) {
-  if (l.v->empty()) die("ValueError", "max() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("max");
   T b = (*l.v)[0];
   auto bk = key(b);
   for (auto& x : *l.v) { auto k = key((T)x); if (bk < k) { b = x; bk = k; } }
   return b;
 }
 template <class T, class F> T l_min(const List<T>& l, F key) {
-  if (l.v->empty()) die("ValueError", "min() arg is an empty sequence");
+  if (l.v->empty()) empty_arg("min");
   T b = (*l.v)[0];
   auto bk = key(b);
   for (auto& x : *l.v) { auto k = key((T)x); if (k < bk) { b = x; bk = k; } }

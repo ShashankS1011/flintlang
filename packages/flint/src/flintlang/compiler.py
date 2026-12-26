@@ -1700,6 +1700,7 @@ class Compiler:
             out.append("#endif")
             out.append("")
         out.append("void flint_main() {")
+        out.append(f"  g_py_minor = {PY_MINOR};")
         self.g_block(self.main_body, out, 1)
         out.append("}")
         out.append("")
@@ -2872,7 +2873,7 @@ class Compiler:
             cmp = "<" if c == "min" else ">"
             return self.g_fused(src, f"{ct} _acc{{}}; bool _has = false;",
                                 lambda e: f"{{ {ct} _v = {e}; if (!_has || _v {cmp} _acc) {{ _acc = _v; _has = true; }} }}",
-                                f'if (!_has) die("ValueError", "{c}() arg is an empty sequence"); return _acc;')
+                                f'if (!_has) empty_arg("{c}"); return _acc;')
         lst = self.g_aslist(src)
         if c == "sum":
             start = self.g(args[1]) if len(args) > 1 else "(i64)0"

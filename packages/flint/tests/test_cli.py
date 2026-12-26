@@ -97,7 +97,9 @@ def test_results_past_64_bits_rerun_in_python(tmp_path, expr):
 
 PYTHON_ERRORS = ["1.0 // (n - 1.0)", "1.0 % (n - 1.0)", "1 % (n - 1)", "int('12a' * n)", "pow(2, 3, n - 1)", "1 << -n",
                  "math.factorial(-n)", "math.isqrt(-n)", "float('1.5x' * n)", "int(float('nan') * n)",
-                 "list(range(1, 5, n - 1))", "0.0 ** -n", "10.0 ** (400 * n)", "int('9' * n, 37)", "int('010' * n, 0)"]
+                 "list(range(1, 5, n - 1))", "0.0 ** -n", "10.0 ** (400 * n)", "int('9' * n, 37)", "int('010' * n, 0)",
+                 "max(list(range(n - 1)))", "min([n * 0.5 for _ in range(n - 1)])", "max(x for x in range(n - 1))",
+                 "min(list(range(n - 1)), key=lambda v: -v)"]
 
 
 @pytest.mark.parametrize("expr", PYTHON_ERRORS)
