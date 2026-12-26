@@ -1660,8 +1660,120 @@ class Compiler:
                 walk(fn.name, fn.node.body)
         return ok - bad - {None}
 
+    def find_unbound(self):
+        """Reads of a variable that some path reaches before any assignment to it (Python raises NameError
+        or UnboundLocalError there). Only these variables get a 'bound' flag, checked at those reads.
+
+        Sets self.ub_reads (ids of the Name nodes to check) and self.ub_vars ((scope, C++ name) pairs:
+        scope None for globals, else the function's name)."""
+        self.ub_reads, self.ub_vars = set(), set()
+        fn_names = set(self.fns)
+
+        def walk(stmts, local, scope, calls):
+            def ex(e, da, shadow):
+                if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Load):
+                    if e.id in shadow:
+                        return
+                    if e.id in local and e.id not in da:
+                        self.ub_reads.add(id(e))
+                        self.ub_vars.add((scope, self.bind.get(id(e))))
+                    if calls is not None and e.id in fn_names:
+                        calls.append(frozenset(da))  # a user function may run here
+                    return
+                if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                    sh = set(shadow)
+                    for g in e.generators:
+                        ex(g.iter, da, sh)
+                        sh |= target_names(g.target)
+                        for c in g.ifs:
+                            ex(c, da, sh)
+                    for part in ((e.key, e.value) if isinstance(e, ast.DictComp) else (e.elt,)):
+                        ex(part, da, sh)
+                    return
+                if isinstance(e, ast.Lambda):
+                    ex(e.body, da, shadow | {a.arg for a in e.args.args})
+                    return
+                for c in ast.iter_child_nodes(e):
+                    ex(c, da, shadow)
+
+            def store(t, da):  # an assignment target: subscripts read their parts, names become bound
+                if isinstance(t, (ast.Tuple, ast.List)):
+                    for x in t.elts:
+                        store(x, da)
+                elif isinstance(t, ast.Name):
+                    da.add(t.id)
+                else:
+                    ex(t, da, set())
+
+            def block(ss, da):
+                for s in ss:
+                    da = stmt(s, da)
+                return da
+
+            def stmt(s, da):
+                da = set(da)
+                if isinstance(s, ast.Assign):
+                    ex(s.value, da, set())
+                    for t in s.targets:
+                        store(t, da)
+                elif isinstance(s, ast.AugAssign):
+                    ex(s.value, da, set())
+                    if isinstance(s.target, ast.Name):
+                        if s.target.id in local and s.target.id not in da:
+                            self.ub_reads.add(id(s.target))
+                            self.ub_vars.add((scope, self.bind.get(id(s.target))))
+                    store(s.target, da)
+                elif isinstance(s, ast.AnnAssign):
+                    if s.value is not None:
+                        ex(s.value, da, set())
+                        store(s.target, da)
+                elif isinstance(s, ast.If):
+                    ex(s.test, da, set())
+                    return block(s.body, da) & block(s.orelse, da)
+                elif isinstance(s, ast.While):
+                    ex(s.test, da, set())
+                    block(s.body, da)
+                    block(s.orelse, da)
+                elif isinstance(s, ast.For):
+                    ex(s.iter, da, set())
+                    inner = set(da)
+                    store(s.target, inner)
+                    block(s.body, inner)
+                    block(s.orelse, da)
+                elif isinstance(s, ast.With):
+                    for item in s.items:
+                        ex(item.context_expr, da, set())
+                        if item.optional_vars is not None:
+                            store(item.optional_vars, da)
+                    return block(s.body, da)
+                elif not isinstance(s, (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+                    ex(s, da, set())
+                return da
+            block(stmts, set())
+
+        calls = []
+        walk(self.main_body, set(self.globals), None, calls)
+        safe = frozenset.intersection(*calls) if calls else frozenset(self.globals)  # bound wherever a function may run
+        for fn in self.fns.values():
+            if not fn.called:
+                continue
+            local = {n for n in fn.locals if n not in fn.params}
+            walk(fn.node.body, local, fn.name, None)
+            for x in ast.walk(fn.node):  # globals the function reads
+                if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and x.id not in fn.locals \
+                        and x.id in self.globals and x.id not in safe and self.bind.get(id(x), "").startswith("gv_"):
+                    self.ub_reads.add(id(x))
+                    self.ub_vars.add((None, self.bind[id(x)]))
+        self.ub_vars.discard((None, None))
+
+    def ub_flag(self, cname):
+        """The 'bound' flag of a variable that may be read before it is assigned, or None."""
+        scope = None if cname.startswith("gv_") else (self.cur.name if self.cur else None)
+        return f"ub_{cname}" if (scope, cname) in self.ub_vars else None
+
     def generate(self):
         self.counters = self.find_counters()
+        self.find_unbound()
         out = ["// generated by flintc", ""]
         for local, mod in self.pymods.items():
             out.append(f'static Py& pm_{local}() {{ static Py* m = new Py(py_import("{mod}")); return *m; }}')
@@ -1671,6 +1783,8 @@ class Compiler:
             if kind(tv) == "none":
                 continue
             out.append(f"static {self.ct(tv)} {cname};")
+            if (None, cname) in self.ub_vars:
+                out.append(f"static bool ub_{cname} = false;")
         out.append("")
         called = [fn for fn in self.fns.values() if fn.called]
         for fn in called:
@@ -1682,6 +1796,8 @@ class Compiler:
             for name, (tv, cname) in fn.locals.items():
                 if name not in fn.params and kind(tv) != "none":
                     out.append(f"  {self.ct(tv)} {cname}{{}};")
+                    if (fn.name, cname) in self.ub_vars:
+                        out.append(f"  bool ub_{cname} = false;")
             self.g_block(fn.node.body, out, 1)
             out.append("}")
             out.append("")
@@ -1866,6 +1982,8 @@ class Compiler:
         ind = "  " * d
         if isinstance(t, ast.Name):
             out.append(f"{ind}{self.bind[id(t)]} = {code};")
+            if self.ub_flag(self.bind[id(t)]):
+                out.append(f"{ind}{self.ub_flag(self.bind[id(t)])} = true;")
         elif isinstance(t, ast.Attribute):
             out.append(f'{ind}py_setattr({self.g(t.value)}, "{t.attr}", {code});')
         elif isinstance(t, ast.Subscript) and kind(self.t(t.value)) == "py":
@@ -1894,6 +2012,8 @@ class Compiler:
         v = self.g(s.value)
         if isinstance(s.target, ast.Name):
             lhs, pre = self.bind[id(s.target)], ""
+            if id(s.target) in self.ub_reads:
+                out.append(f"{ind}if (!ub_{lhs}) unbound();")
         else:
             ref = self.fresh("_r")
             pre = f"auto& {ref} = {self.g(s.target.value)}[{self.g(s.target.slice)}]; "
@@ -2236,6 +2356,8 @@ class Compiler:
             if n.id == "__name__":
                 return cstr("__main__")
             if id(n) in self.bind:
+                if id(n) in self.ub_reads and self.ub_flag(self.bind[id(n)]):
+                    return f"(ub_{self.bind[id(n)]} || unbound(), {self.bind[id(n)]})"
                 return self.bind[id(n)]
             return self.g_const_name(self.canonical(n), n)
         if isinstance(n, ast.Attribute):

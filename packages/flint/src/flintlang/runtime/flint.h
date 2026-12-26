@@ -115,6 +115,10 @@ inline int g_py_minor = 13;
   die("ValueError", m.c_str());
 }
 
+// A variable read before anything was assigned to it: CPython raises NameError or UnboundLocalError (with
+// its own wording and suggestions), so the program reruns there.
+[[noreturn]] __attribute__((cold, noinline)) inline bool unbound() { beyond_native("a variable was read before it was assigned"); }
+
 // 64-bit integer arithmetic, checked: where Python would grow the int, the work moves to CPython.
 [[noreturn]] inline void int_overflow() { beyond_native("an int outgrew 64 bits"); }
 inline i64 ck_add(i64 a, i64 b) { i64 r; if (__builtin_add_overflow(a, b, &r)) int_overflow(); return r; }

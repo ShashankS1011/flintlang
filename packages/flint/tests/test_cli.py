@@ -122,6 +122,25 @@ def test_math_errors_match_python(tmp_path, expr):
     test_errors_match_python(tmp_path, expr)
 
 
+@pytest.mark.parametrize("src", [
+    "n = 2\nfor i in range(n):\n    print(i)\nprint(after)\nafter = 1\n",
+    "x = 0\nif x > 1:\n    y = 2\nprint(x)\ny += 1\n",
+    "def f(k):\n    if k > 1:\n        r = k\n    return r\n\n\nprint(f(5))\nprint(f(0))\n",
+    "def g():\n    return M * 2\n\n\nprint(g())\nM = 1\n",
+    "total = 0\nfor i in range(3):\n    if i == 2:\n        print(prevv)\n    total += i\nprevv = 1\n",
+])
+def test_unbound_reads_fail_like_python(tmp_path, src):
+    # Native code reads a variable before any assignment reached it: python3's NameError or
+    # UnboundLocalError, after the same output, never a stale zero.
+    p = tmp_path / "prog.py"
+    p.write_text(src)
+    subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "prog")], check=True)
+    want = subprocess.run([sys.executable, str(p)], capture_output=True, text=True)
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout) and want.returncode == 1
+    assert got.stderr.splitlines()[-1] == want.stderr.splitlines()[-1]
+
+
 def test_loops_of_functions_that_stay_in_python_are_outlined(tmp_path):
     prog = os.path.join(os.path.dirname(__file__), "programs", "outline_loops.py")
     data = open(prog[:-3] + ".in").read()
