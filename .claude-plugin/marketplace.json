@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "flintlang",
+  "description": "Flint, a compiler for Python, as a Claude Code plugin",
+  "owner": { "name": "Aseem Khandekar" },
+  "plugins": [
+    {
+      "name": "flint",
+      "description": "Run the Python you write with `flint run`: same output as python3, hot loops compiled to native code.",
+      "source": "./plugin",
+      "category": "development",
+      "homepage": "https://github.com/okarin1511/flintlang"
+    }
+  ]
+}
