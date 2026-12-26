@@ -1116,7 +1116,8 @@ class Compiler:
             if el is not None:
                 self.flow(fn.ptv[fn.params[0]], el, k)
         elif self.canonical(k) in ("len", "abs", "str", "int", "float", "str.lower"):
-            pass
+            if el is not None and kind(el) is None:
+                self.need(k, "the items given to the key function")  # sorted([], key=len)
         else:
             raise FlintError(k, "key= must be a lambda, a top-level def, or len/abs/str/int/float")
 
