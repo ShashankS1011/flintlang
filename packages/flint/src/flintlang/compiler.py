@@ -433,8 +433,10 @@ class Compiler:
                 unify(fn.ret, self.annot(fn.node.returns), fn.node)
         # Passes until nothing changes. A value flowing somewhere before its own type is known waits for a
         # later pass; only in the late phase does it link the two (see flow), then a final pass checks.
-        for late in (False, True):
-            self.late = late
+        for phase in ("normal", "late", "settle"):
+            self.late = phase != "normal"
+            if phase == "settle" and not self.settle_empty():
+                break
             same = 0
             for _ in range(40):
                 before = self.snapshot()
@@ -444,6 +446,28 @@ class Compiler:
                     break
         self.final = True
         self.i_pass()
+
+    def settle_empty(self):
+        """Items of containers that never receive one (`sum([])`, `for w in []`) have no type after inference.
+        No value of that type ever exists, so they become ints (as the C++ already defaults), and inference
+        runs again so that what is computed from them gets its own type (`sum([]) ** 0.5` is a float)."""
+        changed = False
+        seen = set()
+
+        def visit(tv):
+            nonlocal changed
+            r = find(tv)
+            if id(r) in seen or r.t is None:
+                return
+            seen.add(id(r))
+            for a in r.t.a:
+                if kind(a) is None and r.t.k in ("list", "set", "deque", "iter", "dict"):
+                    unify(a, mk("int"), None)
+                    changed = True
+                visit(a)
+        for tv in list(self.nt.values()):
+            visit(tv)
+        return changed
 
     def i_pass(self):
         self.cur = None
