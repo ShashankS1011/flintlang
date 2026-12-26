@@ -131,6 +131,18 @@ def total(xs: list[int]) -> int:
 A large read-only argument passed on every call can be wrapped once in `flintlang.freeze(xs)` (an
 immutable tuple): its native form is built on the first call and reused after that.
 
+### Use it from Claude Code
+
+```bash
+uv tool install "git+https://github.com/okarin1511/flintlang#subdirectory=packages/flint"  # flint on PATH
+claude plugin install flint --marketplace okarin1511/flintlang                               # every project
+```
+
+The plugin makes Claude run the Python it writes with `flint run`, without being asked. On 20 broad
+prompts it did so 40 times out of 40, against 0 out of 20 without the plugin ([adoption/RESULTS.md](adoption/RESULTS.md)).
+In Claude Code itself: `/plugin install flint --marketplace okarin1511/flintlang`. For a single
+project, `flint init` instead.
+
 ## nx-flint in detail
 
 <details>
