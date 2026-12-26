@@ -42,6 +42,10 @@ def version_hash():
     return _version
 
 
+class BackendError(Exception):
+    """clang rejected generated C++: a Flint bug. `flint run` then runs the program in CPython instead."""
+
+
 class FlintError(Exception):
     def __init__(self, node, msg, fix=None):
         super().__init__(msg)
@@ -3111,9 +3115,7 @@ def build(path, out):
             cmd += ["-I", os.path.dirname(RUNTIME)] + inc + ld
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
-            sys.stderr.write(f"{path}: internal error: the C++ backend rejected generated code ({src})\n")
-            sys.stderr.write("\n".join(r.stderr.splitlines()[:12]) + "\n")
-            sys.exit(2)
+            raise BackendError(f"the C++ backend rejected generated code ({src})\n" + "\n".join(r.stderr.splitlines()[:12]))
         os.replace(cached + ".tmp", cached)
     if out:
         if os.path.exists(out):
@@ -3277,6 +3279,9 @@ def main(argv):
         if e.fix:
             sys.stderr.write(f"  fix: {e.fix}\n")
         return 1
+    except BackendError as e:
+        sys.stderr.write(f"{path}: internal error: {e}\n")
+        return 2
 
 
 def cli():

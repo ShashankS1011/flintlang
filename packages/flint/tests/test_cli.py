@@ -131,3 +131,20 @@ def test_loops_of_functions_that_stay_in_python_are_outlined(tmp_path):
     assert "main: loop at line 30 (int) -> native, but a call fell back to python (an int outgrew 64 bits)" in report
     assert "main: loop at line 33 (list[int]) -> python: __flint_main_L33() changes a container it was given" in report
     assert "loop at line 37" not in report
+
+
+def test_backend_failure_runs_in_python(tmp_path):
+    # If clang rejects the generated C++ (a Flint bug), `flint run` still prints what python3 prints.
+    cxx = tmp_path / "cxx"
+    cxx.write_text('#!/bin/sh\ncase "$*" in *c++-header*) exec clang++ "$@";; esac\necho "rejected" >&2\nexit 1\n')
+    cxx.chmod(0o755)
+    src = "total = 0\nfor i in range(10):\n    total += i\nprint(total)\n"
+    want = run([], tmp_path, src)
+    p = tmp_path / "prog.py"
+    env = {**os.environ, "FLINT_CXX": str(cxx), "FLINT_CACHE": str(tmp_path / "cache")}
+    got = subprocess.run([sys.executable, "-m", "flintlang", "run", str(p)], capture_output=True, text=True, env=env)
+    assert got.returncode == 0 and got.stdout == want.stdout == "45\n"
+    assert "internal error" in got.stderr
+    b = subprocess.run([sys.executable, "-m", "flintlang", "build", str(p), "-o", str(tmp_path / "x")],
+                       capture_output=True, text=True, env=env)
+    assert b.returncode == 2 and "rejected" in b.stderr
