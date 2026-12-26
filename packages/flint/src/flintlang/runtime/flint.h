@@ -1275,10 +1275,23 @@ template <class... Ts> void put(std::string& o, const std::tuple<Ts...>& t) {
   o += ')';
 }
 template <class K, class V> void put(std::string& o, const Dict<K, V>& d) {
+  static const char* factory[] = {"", "", "int", "float", "str", "list", "set", "bool"};
+  uint8_t f = d.d->flavor;
+  if (f == D_COUNTER) {  // Counter's repr: most common first, Counter() when empty
+    if (!d.size()) { o += "Counter()"; return; }
+    o += "Counter({";
+    bool first = true;
+    auto mc = d.most_common();  // (a range-for over a temporary's member would outlive it)
+    for (auto& [k, v] : *mc.v) { if (!first) o += ", "; first = false; putr(o, k); o += ": "; putr(o, v); }
+    o += "})";
+    return;
+  }
+  if (f != D_DICT) { o += "defaultdict(<class '"; o += factory[f]; o += "'>, "; }
   o += '{';
   bool first = true;
   d.each([&](const K& k, auto& v) { if (!first) o += ", "; first = false; putr(o, k); o += ": "; putr(o, (V)v); });
   o += '}';
+  if (f != D_DICT) o += ')';
 }
 template <class T> void put(std::string& o, const Set<T>& s) {
   if (!s.size()) { o += "set()"; return; }

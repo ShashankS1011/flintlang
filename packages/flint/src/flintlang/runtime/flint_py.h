@@ -69,7 +69,14 @@ template <class... Ts> Py to_py(const std::tuple<Ts...>& t) {
 template <class K, class V> Py to_py(const Dict<K, V>& d) {
   Py r(PyDict_New());
   d.each([&](const K& k, auto& v) { PyDict_SetItem(r.o, to_py(k).o, to_py((V)v).o); });
-  return r;
+  if (d.d->flavor == D_DICT) return r;
+  // A Counter or defaultdict goes back to Python as one, in the same order.
+  Py col(PyImport_ImportModule("collections"));
+  if (!col.o) py_fail();
+  if (d.d->flavor == D_COUNTER) return Py(PyObject_CallFunctionObjArgs(Py(PyObject_GetAttrString(col.o, "Counter")).o, r.o, nullptr));
+  PyObject* fac[] = {nullptr, nullptr, (PyObject*)&PyLong_Type, (PyObject*)&PyFloat_Type, (PyObject*)&PyUnicode_Type,
+                     (PyObject*)&PyList_Type, (PyObject*)&PySet_Type, (PyObject*)&PyBool_Type};
+  return Py(PyObject_CallFunctionObjArgs(Py(PyObject_GetAttrString(col.o, "defaultdict")).o, fac[d.d->flavor], r.o, nullptr));
 }
 
 // ---------- Python -> native
