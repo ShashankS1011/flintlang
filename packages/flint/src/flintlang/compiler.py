@@ -1322,7 +1322,9 @@ class Compiler:
             t0 = A(0)
             if nargs > 1:
                 self.want_int(A(1), n)
-                return mk("int") if kind(t0) in ("int", "bool") else mk("num") if kind(t0) == "num" else mk("float")
+                if kind(t0) is None and not self.final:
+                    return None  # (still unknown at the end, it is an int: sum([]) is 0)
+                return mk("int") if kind(t0) in ("int", "bool", None) else mk("num") if kind(t0) == "num" else mk("float")
             return mk("int")
         if c in ("exit", "quit", "sys.exit"):
             if nargs:
