@@ -1421,7 +1421,7 @@ inline void fmt(std::string& o, double x, const char* spec) {
     if (t == '%') b += '%';
   }
   if (p.comma) group3(b, p.gsep);
-  if (p.sign == '+' && x >= 0) b = "+" + b;
+  if (p.sign != '-' && !std::signbit(x)) b = std::string(1, p.sign) + b;  // "+" or " " (-0.0 keeps its minus)
   pad(o, b, p, '>');
 }
 inline void fmt(std::string& o, i64 x, const char* spec) {
@@ -1436,7 +1436,7 @@ inline void fmt(std::string& o, i64 x, const char* spec) {
     if (p.type == 'X') for (auto& c : b) c = (char)toupper(c);
   } else put(b, x);
   if (p.comma) group3(b, p.gsep, (p.type == 'x' || p.type == 'X' || p.type == 'o' || p.type == 'b') ? 4 : 3);
-  if (p.sign == '+' && x >= 0) b = "+" + b;
+  if (p.sign != '-' && x >= 0) b = std::string(1, p.sign) + b;
   pad(o, b, p, '>');
 }
 inline void fmt(std::string& o, bool x, const char* spec) {
