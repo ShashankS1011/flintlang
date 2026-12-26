@@ -1419,6 +1419,8 @@ class Compiler:
                 return mk("tuple", mk("str"), mk("str"), mk("str"))
             if m == "join":
                 el = self.i_iter(args[0])
+                if el is not None and kind(el) is None:
+                    unify(el, mk("str"), n)  # "".join([]): only strs can be joined
                 if el is not None and kind(el) not in (None, "str"):
                     raise FlintError(n, "str.join needs strings", "convert first: ' '.join(map(str, xs))")
                 return mk("str")
@@ -1435,6 +1437,8 @@ class Compiler:
                 return mk("str")
             if m == "join":
                 el = self.i_iter(args[0])
+                if el is not None and kind(el) is None:
+                    unify(el, mk("bytes"), n)
                 if el is not None and kind(el) not in (None, "bytes"):
                     raise FlintError(n, "bytes.join needs bytes")
                 return mk("bytes")
