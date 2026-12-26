@@ -1,11 +1,13 @@
 """Draws docs/speedup-{light,dark}.svg, the README's nx-flint speedup chart, from the measured table."""
 import os
 
-ROWS = [  # algorithm, facebook speedup, astro-ph speedup (README table, `make bench-nx`)
+ROWS = [  # algorithm, facebook speedup, astro-ph speedup (packages/nx-flint/README.md table, `make bench-nx`)
     ("closeness_centrality", 39, 42),
     ("betweenness_centrality", 34, 37),
+    ("betweenness (weighted)", 30, 33),
     ("clustering", 52, 27),
     ("transitivity", 49, 27),
+    ("square_clustering", 12, 14),
     ("triangles", 10, 6),
     ("core_number", 6, 6),
 ]
