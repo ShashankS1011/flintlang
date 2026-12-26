@@ -1319,7 +1319,26 @@ inline void fmt(std::string& o, double x, const char* spec) {
   std::string b;
   char t = p.type;
   if (!t && p.prec < 0) put(b, x);
-  else {
+  else if (!t && std::isfinite(x)) {
+    // No type but a precision: like 'g', yet switching to an exponent one digit sooner and always
+    // keeping a digit after the point (format(12.0, ".3") is "12.0", format(123.0, ".3") "1.23e+02").
+    int P = p.prec ? p.prec : 1;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%.*e", P - 1, x);
+    int X = atoi(strchr(buf, 'e') + 1);
+    if (X >= -4 && X < P - 1) {
+      snprintf(buf, sizeof buf, "%.*f", P - 1 - X, x);
+      b = buf;
+      if (b.find('.') == std::string::npos) b += ".0";
+      while (b.back() == '0' && b[b.size() - 2] != '.') b.pop_back();
+    } else {
+      std::string s = buf;
+      size_t e = s.find('e');
+      std::string m = s.substr(0, e);
+      if (m.find('.') != std::string::npos) { while (m.back() == '0') m.pop_back(); if (m.back() == '.') m.pop_back(); }
+      b = m + s.substr(e);
+    }
+  } else {
     char f[16];
     char tt = t ? t : 'g';
     if (tt == '%') { x *= 100; tt = 'f'; }
